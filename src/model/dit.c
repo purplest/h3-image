@@ -461,10 +461,16 @@ h3i_dit *h3i_dit_load(h3i_gpu *gpu, const h3i_source *source,
         names[b * 4u + 2u] = name_buf[b][2];
         names[b * 4u + 3u] = name_buf[b][3];
     }
+    if (d->progress && !resident) {
+        d->progress("load DiT blocks", 0, 1, d->progress_opaque);
+    }
     d->stream = h3i_stream_create(gpu, source, names, H3I_DIT_BLOCKS, 4,
                                   resident, 1, error, error_size);
     if (d->stream == NULL) {
         goto fail;
+    }
+    if (d->progress && !resident) {
+        d->progress("load DiT blocks", 1, 1, d->progress_opaque);
     }
 
     /* Resident small weights + projections (SPEC §8.1) — one command
@@ -569,6 +575,11 @@ fail:
     return NULL;
 }
 
+int h3i_dit_streamed(const h3i_dit *dit)
+{
+    return dit ? dit->streamed : 0;
+}
+
 void h3i_dit_free(h3i_dit *dit)
 {
     dit_release(dit);
@@ -598,6 +609,9 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
     }
 
     /* ---- text refinement, once per request (SPEC §3.8) ---- */
+    if (d->progress) {
+        d->progress("refine text", 0, 1, d->progress_opaque);
+    }
     text = h3i_gpu_tensor_from_bf16(d->gpu, text_bf16, T * DIT_TEXT_DIM);
     if (text == NULL) {
         h3i_fail(error, error_size, "DiT denoise: cannot upload text: %s",
@@ -624,6 +638,9 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
         TRY(h3i_gpu_submit(d->gpu), "submit refiner final norm");
     }
 
+    if (ok && d->progress) {
+        d->progress("refine text", 1, 1, d->progress_opaque);
+    }
     /* ---- six Euler steps (SPEC §3.10-3.12) ---- */
     if (ok) {
         ok = h3i_gpu_tensor_write_f32(d->img, image_rows,
@@ -657,6 +674,10 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                 H3I_DIT_HIDDEN),
             "patch projection");
         for (unsigned b = 0; b < H3I_DIT_BLOCKS && ok; b++) {
+            if (d->progress) {
+                d->progress("denoise block", (int)b + 1,
+                            (int)H3I_DIT_BLOCKS, d->progress_opaque);
+            }
             h3i_gpu_tensor *w[4] = { NULL, NULL, NULL, NULL };
             const h3i_gpu_tensor *mtab = h3i_modulation_block(d->mod, (int)b);
             TRY(h3i_stream_acquire(d->stream, b, w, error, error_size),
@@ -721,6 +742,17 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
         if (!ok) {
             break;
         }
+        if (getenv("H3I_DEBUG_V")) {
+            double sv = 0.0, sx = 0.0;
+            for (size_t i = 0; i < N * DIT_VIDEO_PATCH; i++) {
+                sv += (double)v[i] * v[i];
+                sx += (double)image_rows[R * DIT_VIDEO_PATCH + i] *
+                      (double)image_rows[R * DIT_VIDEO_PATCH + i];
+            }
+            fprintf(stderr, "DBG step %d: v rms %.6f  x rms %.6f\n", s,
+                    sqrt(sv / (N * DIT_VIDEO_PATCH)),
+                    sqrt(sx / (N * DIT_VIDEO_PATCH)));
+        }
         /* Euler velocity update (SPEC §3.12): two separately rounded
          * F32 ops; the reference rows are never touched. */
         if (!h3i_euler_velocity_step(image_rows + R * DIT_VIDEO_PATCH, v,
@@ -733,7 +765,8 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
             break;
         }
         if (d->progress != NULL) {
-            d->progress("step", s + 1, H3I_STEPS, d->progress_opaque);
+            d->progress("denoise step", s + 1, H3I_STEPS,
+                        d->progress_opaque);
         }
     }
 

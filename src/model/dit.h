@@ -42,4 +42,7 @@ void h3i_dit_free(h3i_dit *dit);
 int h3i_dit_denoise(h3i_dit *dit, const uint16_t *text_bf16,
                     float *image_rows, char *error, size_t error_size);
 
+/* 1 when the big matrices stream from SSD (SPEC §2.7/§3.14). */
+int h3i_dit_streamed(const h3i_dit *dit);
+
 #endif /* H3I_MODEL_DIT_H */
