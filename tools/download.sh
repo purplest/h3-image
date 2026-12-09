@@ -104,29 +104,35 @@ stage_gguf() {
     need_free "$GGUF_DIR" 40
     if [ "$HUB" = modelscope ]; then
         # ModelScope route: small files from the official MS mirror; TE GGUF
-        # from leejet; VAE from Comfy-Org. The pruned DiT GGUF lives only in
-        # Hearthscale's HF repo (no MS mirror) — warn and skip it; drop the
-        # file into $GGUF_DIR manually or re-run with H3I_HUB=huggingface
-        # from a network that reaches HF.
+        # from leejet; VAE from Comfy-Org; pruned DiT GGUF from unsloth.
+        # The spec's canonical DiT source (Hearthscale) is HF-only with no
+        # ModelScope mirror; unsloth/MiniMax-H3-Image-GGUF carries the same
+        # pruned quantizations under identical names, and every file is
+        # sha256-verified against the hub metadata.
         python3 "$ROOT/tools/modelscope_get.py" MiniMax/MiniMax-H3-Image \
             "$GGUF_DIR" tokenizer/tokenizer.json vae/config.json \
             pdd_config.json || return 1
-        dit_gguf="minimax_h3_image_pruned-$DIT_QUANT.gguf"
-        if [ -f "$GGUF_DIR/$dit_gguf" ]; then
-            echo "download.sh: $dit_gguf already present"
-        else
-            echo "download.sh: WARNING: $dit_gguf has no ModelScope mirror;" \
-                 "place it at $GGUF_DIR/$dit_gguf manually" >&2
-        fi
         python3 "$ROOT/tools/modelscope_get.py" leejet/MiniMax-H3-GGUF \
             "$GGUF_DIR" "qwen3vl_32b_minimax_h3-$TE_QUANT.gguf" &
         p1=$!
         python3 "$ROOT/tools/modelscope_get.py" Comfy-Org/MiniMax-H3-Image \
             "$GGUF_DIR" vae/minimax_h3_image_vae_fp16.safetensors &
         p2=$!
+        dit_gguf="minimax_h3_image_pruned-$DIT_QUANT.gguf"
+        if [ -f "$GGUF_DIR/$dit_gguf" ]; then
+            echo "download.sh: $dit_gguf already present"
+            p3=""
+        else
+            python3 "$ROOT/tools/modelscope_get.py" unsloth/MiniMax-H3-Image-GGUF \
+                "$GGUF_DIR" "$dit_gguf" &
+            p3=$!
+        fi
         rc=0
         wait "$p1" || rc=1
         wait "$p2" || rc=1
+        if [ -n "$p3" ]; then
+            wait "$p3" || rc=1
+        fi
         return $rc
     fi
     # Config/tokenizer files from the official repo land in the GGUF dir.
