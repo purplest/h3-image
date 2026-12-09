@@ -1,0 +1,109 @@
+# h3-image — MiniMax-H3-Image inference on Apple Silicon (C / Objective-C / Metal).
+# SPEC.md is the source of truth — kept local-only (untracked, gitignored);
+# the build contract is SPEC part 6 §4. GPU runtime derived from h3.c@8974cc0 (MIT).
+#
+#   make            → h3-image + build/h3i_shaders.metal
+#   make lib        → build/libh3image.a + build/h3i_shaders.metal (no CLI yet)
+#   make test       → every build/test_* (stop at first failure), then tests/test_cli.sh
+#   make test-quick → layout weights stream gpu_ops handoff ane + cli
+#   make check-images
+#   make tools      → build/<name> for each tools/*.c
+#   make clean
+
+CC = clang
+AR = ar
+
+# FP contraction OFF everywhere: the spec's separately-rounded F32 ops must
+# not fuse; explicit fma() calls still emit FMA (SPEC §1.4, §4.0, §5).
+CFLAGS = -std=c11 -O3 -MMD -MP -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
+         -Wno-sign-conversion -ffp-contract=off -D_DARWIN_C_SOURCE -Isrc
+OBJCFLAGS = $(CFLAGS) -fobjc-arc
+FRAMEWORKS = -framework Foundation -framework Metal -framework MetalPerformanceShaders \
+             -framework MetalPerformanceShadersGraph -framework Accelerate \
+             -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers \
+             -framework CoreML
+LDLIBS = $(FRAMEWORKS) -licucore -lm
+
+C_SRCS := $(shell find src -name '*.c' 2>/dev/null)
+M_SRCS := $(shell find src -name '*.m' 2>/dev/null)
+LIB_C_SRCS := $(filter-out src/app/main.c,$(C_SRCS))
+LIB_OBJS := $(patsubst %,build/%.o,$(LIB_C_SRCS) $(M_SRCS))
+MAIN_OBJ := build/src/app/main.c.o
+
+TEST_SRCS := $(wildcard tests/test_*.c)
+TEST_BINS := $(patsubst tests/%.c,build/%,$(TEST_SRCS))
+TOOL_SRCS := $(wildcard tools/*.c)
+TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
+
+# SPEC §6.5 quick suite (the remaining tests arrive with their build-order step).
+QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
+
+.PHONY: all lib test test-quick check-images tools clean tests-build
+
+all: h3-image build/h3i_shaders.metal
+
+# Library + shaders only: lets tests build and run before src/app/main.c
+# (the CLI) exists — SPEC §1.7 build order step 8.
+lib: build/libh3image.a build/h3i_shaders.metal
+
+build/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.m.o: %.m
+	@mkdir -p $(dir $@)
+	$(CC) $(OBJCFLAGS) -c $< -o $@
+
+# Archive deleted and recreated each time (SPEC §6.4).
+build/libh3image.a: $(LIB_OBJS)
+	@mkdir -p build
+	rm -f $@
+	$(AR) rcs $@ $(LIB_OBJS)
+
+h3-image: $(MAIN_OBJ) build/libh3image.a
+	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJ) build/libh3image.a $(LDLIBS)
+
+# Combined shader source (SPEC §6.4): h3.c-derived base + h3-image kernels.
+build/h3i_shaders.metal: src/gpu/shaders.metal src/gpu/kernels.metal
+	@mkdir -p build
+	cat src/gpu/shaders.metal src/gpu/kernels.metal > $@
+
+# Two-step test build: compile to an object, then link object + archive.
+build/tests/%.c.o: tests/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TEST_BINS): build/test_%: build/tests/test_%.c.o build/libh3image.a
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+build/tools/%.c.o: tools/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TOOL_BINS): build/%: build/tools/%.c.o build/libh3image.a
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests-build: $(TEST_BINS) $(TOOL_BINS)
+
+# SPEC §6.4: every build/test_* (stop at first nonzero), then test_cli.sh,
+# each preceded by "== <name>".
+test: build/h3i_shaders.metal $(TEST_BINS)
+	@for t in $(TEST_BINS); do echo "== $${t##*/}"; ./$$t || exit 1; done
+	@echo "== test_cli.sh"; ./tests/test_cli.sh
+
+test-quick: build/h3i_shaders.metal $(addprefix build/,$(QUICK_TESTS))
+	@for t in $(QUICK_TESTS); do echo "== $$t"; ./build/$$t || exit 1; done
+	@echo "== test_cli.sh"; ./tests/test_cli.sh
+
+check-images: all
+	./tests/check_images.sh
+
+tools: $(TOOL_BINS)
+
+clean:
+	rm -rf build h3-image
+
+# Keep pattern-built objects (make would otherwise delete them as intermediates).
+.SECONDARY:
+
+-include $(shell find build -name '*.d' 2>/dev/null)

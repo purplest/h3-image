@@ -1,0 +1,24 @@
+# The rebuild specification is kept locally as a working reference only;
+# it is intentionally NOT part of the repository or its history.
+SPEC.md
+
+# Build tree and binary (SPEC §6.4: all objects and outputs live under build/)
+build/
+h3-image
+
+# Generated outputs (images, benchmarks, check-image runs)
+outputs/
+
+# Weights are never committed (they live in ~/models)
+models/
+*.gguf
+*.safetensors
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
+*.swp
