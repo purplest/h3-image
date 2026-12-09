@@ -93,6 +93,31 @@ static int gpu_operation(h3i_gpu *gpu, int ok, char *error,
     return 0;
 }
 
+
+static void te_probe_row0(h3i_gpu *gpu, h3i_gpu_tensor *t, int layer,
+                          const char *label)
+{
+    if (layer != 6 || getenv("H3I_DEBUG_TE6") == NULL) {
+        return;
+    }
+    uint16_t *row = (uint16_t *)malloc((size_t)TEXT_HIDDEN * sizeof *row);
+    if (row == NULL) {
+        return;
+    }
+    double s = 0.0;
+    if (h3i_gpu_tensor_read_bf16(t, row, TEXT_HIDDEN)) {
+        for (size_t j = 0; j < TEXT_HIDDEN; j++) {
+            uint32_t bits = (uint32_t)row[j] << 16;
+            float fv;
+            memcpy(&fv, &bits, sizeof fv);
+            s += (double)fv * fv;
+        }
+        fprintf(stderr, "DBG L%d %-28s row0 rms %.3f\n", layer, label,
+                sqrt(s / (double)TEXT_HIDDEN));
+    }
+    free(row);
+}
+
 static int encode_layer(h3i_gpu *gpu, const text_layer_weights *weight,
                         uint32_t tokens, h3i_gpu_tensor *hidden,
                         h3i_gpu_tensor *norm, h3i_gpu_tensor *query,
@@ -109,18 +134,48 @@ static int encode_layer(h3i_gpu *gpu, const text_layer_weights *weight,
     OP(h3i_gpu_rms_norm_bf16(gpu, norm, hidden, weight->input_norm,
                              tokens, TEXT_HIDDEN, TEXT_RMS_EPSILON),
        "input RMSNorm");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, norm, 6, "norm");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, query, norm, weight->query, NULL, tokens,
                            TEXT_HIDDEN, TEXT_QUERY_DIM), "query projection");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, query, 6, "q");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, key, norm, weight->key, NULL, tokens,
                            TEXT_HIDDEN, TEXT_KV_DIM), "key projection");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, key, 6, "k");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, value, norm, weight->value, NULL, tokens,
                            TEXT_HIDDEN, TEXT_KV_DIM), "value projection");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, value, 6, "v");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_head_rms_norm_bf16(gpu, query, weight->query_norm, tokens,
                                   TEXT_QUERY_HEADS, TEXT_HEAD_DIM,
                                   TEXT_RMS_EPSILON), "query RMSNorm");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, query, 6, "qnorm");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_head_rms_norm_bf16(gpu, key, weight->key_norm, tokens,
                                   TEXT_KV_HEADS, TEXT_HEAD_DIM,
                                   TEXT_RMS_EPSILON), "key RMSNorm");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, key, 6, "knorm");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_rope_text_bf16(gpu, query, key, rope_cos, rope_sin, tokens,
                               TEXT_QUERY_HEADS, TEXT_KV_HEADS, TEXT_HEAD_DIM),
        "RoPE");
@@ -128,25 +183,138 @@ static int encode_layer(h3i_gpu *gpu, const text_layer_weights *weight,
                                TEXT_QUERY_HEADS, TEXT_KV_HEADS, TEXT_HEAD_DIM,
                                1.0f / sqrtf((float)TEXT_HEAD_DIM)),
        "causal GQA");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, attention_heads, 6, "gqa");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, attention_output, attention_heads,
                            weight->attention_output, NULL, tokens,
                            TEXT_QUERY_DIM, TEXT_HIDDEN),
        "attention output projection");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, attention_output, 6, "o_proj");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_add_bf16(gpu, hidden, hidden, attention_output,
                         tokens * TEXT_HIDDEN), "attention residual");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, hidden, 6, "res1");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_rms_norm_bf16(gpu, norm, hidden, weight->post_norm, tokens,
                              TEXT_HIDDEN, TEXT_RMS_EPSILON),
        "post-attention RMSNorm");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, norm, 6, "postnorm");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, gate, norm, weight->gate, NULL, tokens,
                            TEXT_HIDDEN, TEXT_INTERMEDIATE), "MLP gate");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, gate, 6, "gate");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, up, norm, weight->up, NULL, tokens,
                            TEXT_HIDDEN, TEXT_INTERMEDIATE), "MLP up");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        for (int wk = 0; wk < 2; wk++) {
+            h3i_gpu_tensor *t = wk == 0 ? gate : up;
+            uint16_t *buf = (uint16_t *)malloc(
+                (size_t)tokens * TEXT_INTERMEDIATE * 2);
+            if (buf != NULL && h3i_gpu_tensor_read_bf16(
+                    t, buf, (size_t)tokens * TEXT_INTERMEDIATE)) {
+                double mx = 0; uint64_t mi = 0;
+                for (uint64_t j = 0; j < TEXT_INTERMEDIATE; j++) {
+                    uint32_t b = (uint32_t)buf[j] << 16;
+                    float f; memcpy(&f, &b, sizeof f);
+                    if (fabs((double)f) > mx) { mx = fabs((double)f); mi = j; }
+                }
+                fprintf(stderr, "DBG L6 %s row0 full max %.4g at %llu\n",
+                        wk == 0 ? "gate" : "up", mx,
+                        (unsigned long long)mi);
+            }
+            free(buf);
+        }
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_silu_mul_bf16(gpu, gate, gate, up,
                              tokens * TEXT_INTERMEDIATE), "fused SwiGLU");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, gate, 6, "swiglu");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        uint16_t *rw = (uint16_t *)malloc(
+            (size_t)tokens * TEXT_INTERMEDIATE * 2);
+        if (rw != NULL && h3i_gpu_tensor_read_bf16(gate, rw,
+                                                   (size_t)tokens * TEXT_INTERMEDIATE)) {
+            double mx = 0; uint64_t mi = 0;
+            for (uint64_t j = 0; j < TEXT_INTERMEDIATE; j++) {
+                uint32_t b = (uint32_t)rw[j] << 16;
+                float f; memcpy(&f, &b, sizeof f);
+                if (fabs((double)f) > mx) { mx = fabs((double)f); mi = j; }
+            }
+            fprintf(stderr, "DBG L6 swiglu row0 max %.4g at %llu\n", mx,
+                    (unsigned long long)mi);
+            {
+                double r0 = 0, r4 = 0;
+                for (uint64_t j = 0; j < TEXT_INTERMEDIATE; j++) {
+                    uint32_t b = (uint32_t)rw[j] << 16;
+                    float f; memcpy(&f, &b, sizeof f);
+                    r0 += (double)f * f;
+                }
+                for (uint64_t j = 0; j < TEXT_INTERMEDIATE; j++) {
+                    uint32_t b = (uint32_t)rw[(uint64_t)4 * TEXT_INTERMEDIATE + j] << 16;
+                    float f; memcpy(&f, &b, sizeof f);
+                    r4 += (double)f * f;
+                }
+                fprintf(stderr, "DBG L6 gate row0 rms %.4f row4 rms %.4f tail:",
+                        sqrt(r0 / TEXT_INTERMEDIATE), sqrt(r4 / TEXT_INTERMEDIATE));
+                for (uint64_t j = 24376; j < 24386; j++) {
+                    uint32_t b = (uint32_t)rw[j] << 16;
+                    float f; memcpy(&f, &b, sizeof f);
+                    fprintf(stderr, " %.4g", (double)f);
+                }
+                fputc('\n', stderr);
+            }
+        }
+        free(rw);
+        uint16_t *ro = (uint16_t *)malloc(
+            (size_t)TEXT_HIDDEN * 2);
+        if (ro != NULL && h3i_gpu_tensor_read_bf16(mlp_output, ro,
+                                                   TEXT_HIDDEN)) {
+            double mx = 0; uint64_t mi = 0;
+            for (uint64_t j = 0; j < TEXT_HIDDEN; j++) {
+                uint32_t b = (uint32_t)ro[j] << 16;
+                float f; memcpy(&f, &b, sizeof f);
+                if (fabs((double)f) > mx) { mx = fabs((double)f); mi = j; }
+            }
+            fprintf(stderr, "DBG L6 down row0 max %.4g at %llu\n", mx,
+                    (unsigned long long)mi);
+        }
+        free(ro);
+    }
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_linear_bf16(gpu, mlp_output, gate, weight->down, NULL, tokens,
                            TEXT_INTERMEDIATE, TEXT_HIDDEN), "MLP down");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, mlp_output, 6, "down");
+        h3i_gpu_begin(gpu);
+    }
     OP(h3i_gpu_add_bf16(gpu, hidden, hidden, mlp_output,
                         tokens * TEXT_HIDDEN), "MLP residual");
+    if (layer == 6 && getenv("H3I_DEBUG_TE6")) {
+        h3i_gpu_submit(gpu);
+        te_probe_row0(gpu, hidden, 6, "res2");
+        h3i_gpu_begin(gpu);
+    }
 #undef OP
     return 1;
 }
@@ -341,9 +509,10 @@ static int text_encode_bf16_impl(
             names[l * TEXT_LAYER_WEIGHTS + k] = names_buf[l][k];
         }
     }
+    int te_resident = getenv("H3I_TE_RESIDENT") != NULL;
     h3i_stream *stream = h3i_stream_create(gpu, &source, names, TEXT_LAYERS,
-                                           TEXT_LAYER_WEIGHTS, 0, 0,
-                                           error, error_size);
+                                           TEXT_LAYER_WEIGHTS, te_resident,
+                                           0, error, error_size);
     if (!stream) {
         ok = 0;
         goto cleanup;
@@ -356,6 +525,107 @@ static int text_encode_bf16_impl(
         if (ok) {
             ok = h3i_stream_acquire(stream, (size_t)layer, w, error,
                                     error_size);
+        }
+        if (ok && layer == 6 && getenv("H3I_DEBUG_TE6_FULL")) {
+            {
+                const h3i_tensor_rec *rec =
+                    h3i_source_find(&source, "model.language_model.layers.6.mlp.down_proj.weight");
+                uint64_t n = rec ? rec->elements : 0;
+                uint16_t *bu = (uint16_t *)malloc(n * 2);
+                float *cpu = h3i_source_read_f32(
+                    &source, "model.language_model.layers.6.mlp.down_proj.weight",
+                    0, error, error_size);
+                if (bu && cpu && rec && h3i_gpu_tensor_read_bf16(w[10], bu, n)) {
+                    uint64_t rows = n / 25600;
+                    double worst_gpu = 0, worst_cpu = 0;
+                    uint64_t worst_row = 0;
+                    for (uint64_t r = 0; r < rows; r++) {
+                        double mg = 0, mc = 0;
+                        for (uint64_t j = 0; j < 25600; j++) {
+                            uint32_t bits = (uint32_t)bu[r * 25600 + j] << 16;
+                            float fv;
+                            memcpy(&fv, &bits, sizeof fv);
+                            double a = fabs((double)fv);
+                            double b = fabs((double)cpu[r * 25600 + j]);
+                            if (a > mg) mg = a;
+                            if (b > mc) mc = b;
+                        }
+                        if (mg > worst_gpu) { worst_gpu = mg; worst_row = r; }
+                        if (mc > worst_cpu) worst_cpu = mc;
+                    }
+                    fprintf(stderr, "DBG L6 down slot vs cpu: worst row max gpu %.4f (row %llu) cpu %.4f\n",
+                            worst_gpu, (unsigned long long)worst_row, worst_cpu);
+                    double m0 = 0, m1 = 0;
+                    uint64_t ndiff = 0, first = n;
+                    for (uint64_t j = 0; j < n; j++) {
+                        uint32_t bits = (uint32_t)bu[j] << 16;
+                        float fv;
+                        memcpy(&fv, &bits, sizeof fv);
+                        double a = fabs((double)fv);
+                        if (j < n / 2) { if (a > m0) m0 = a; }
+                        else { if (a > m1) m1 = a; }
+                        uint32_t cb;
+                        float cf = cpu[j];
+                        uint32_t fb;
+                        memcpy(&fb, &cf, sizeof fb);
+                        uint16_t want = (uint16_t)((fb + 0x7FFFu + ((fb >> 16) & 1u)) >> 16);
+                        if (bu[j] != want) {
+                            if (first == n) first = j;
+                            ndiff++;
+                        }
+                    }
+                    fprintf(stderr, "DBG L6 down halves max %.4f / %.4f  ndiff %llu first %llu\n",
+                            m0, m1, (unsigned long long)ndiff,
+                            (unsigned long long)first);
+                    {
+                        float *cpu5 = h3i_source_read_f32(
+                            &source,
+                            "model.language_model.layers.5.mlp.down_proj.weight",
+                            0, error, error_size);
+                        if (cpu5) {
+                            uint64_t d5 = 0, d5first = n;
+                            for (uint64_t j = 0; j < n; j++) {
+                                float cf = cpu5[j];
+                                uint32_t fb;
+                                memcpy(&fb, &cf, sizeof fb);
+                                uint16_t want =
+                                    (uint16_t)((fb + 0x7FFFu +
+                                                ((fb >> 16) & 1u)) >> 16);
+                                if (bu[j] != want) {
+                                    if (d5first == n) d5first = j;
+                                    d5++;
+                                }
+                            }
+                            fprintf(stderr,
+                                    "DBG L6 slot vs L5 cpu: ndiff %llu first %llu\n",
+                                    (unsigned long long)d5,
+                                    (unsigned long long)d5first);
+                        }
+                        free(cpu5);
+                    }
+                }
+                free(bu);
+                free(cpu);
+            }
+        }
+        if (ok && layer == 6 && getenv("H3I_DEBUG_TE6")) {
+            /* Compare the streamed slot contents against sane stats. */
+            for (int wk = 8; wk <= 10; wk++) {
+                uint16_t *buf = (uint16_t *)malloc(4096 * 2);
+                if (buf != NULL && h3i_gpu_tensor_read_bf16(w[wk], buf, 4096)) {
+                    double s = 0.0, m = 0.0;
+                    for (int j = 0; j < 4096; j++) {
+                        uint32_t bits = (uint32_t)buf[j] << 16;
+                        float fv;
+                        memcpy(&fv, &bits, sizeof fv);
+                        s += (double)fv * fv;
+                        if (fabs(fv) > m) m = fabs(fv);
+                    }
+                    fprintf(stderr, "DBG L6 slot[%d] first4096 rms %.4f max %.4f\n",
+                            wk, sqrt(s / 4096), m);
+                }
+                free(buf);
+            }
         }
         if (ok) {
             weight.input_norm = w[0];
@@ -384,6 +654,63 @@ static int text_encode_bf16_impl(
         if (ok) {
             ok = gpu_operation(gpu, h3i_gpu_submit(gpu), error, error_size,
                                "layer stream submit", layer);
+        }
+        if (ok && layer == 6 && getenv("H3I_DEBUG_TE")) {
+            /* post-submit: decode commands have executed; compare the
+             * MLP weight slots against CPU decodes element-wise. */
+            for (int wk = 8; wk <= 10; wk++) {
+                const char *nm[3] = {
+                    "model.language_model.layers.6.mlp.gate_proj.weight",
+                    "model.language_model.layers.6.mlp.up_proj.weight",
+                    "model.language_model.layers.6.mlp.down_proj.weight"};
+                const h3i_tensor_rec *rec = h3i_source_find(&source, nm[wk - 8]);
+                uint64_t n = rec ? rec->elements : 0;
+                uint16_t *bu = (uint16_t *)malloc(n * 2);
+                float *cpu = h3i_source_read_f32(&source, nm[wk - 8], 0,
+                                                 error, error_size);
+                if (bu && cpu && rec &&
+                    h3i_gpu_tensor_read_bf16(w[wk], bu, n)) {
+                    uint64_t nd = 0, first = n;
+                    double mx = 0;
+                    for (uint64_t j = 0; j < n; j++) {
+                        uint32_t b = (uint32_t)bu[j] << 16;
+                        float fv;
+                        memcpy(&fv, &b, sizeof fv);
+                        if (fabs((double)fv) > mx) mx = fabs((double)fv);
+                        float cf = cpu[j];
+                        uint32_t fb;
+                        memcpy(&fb, &cf, sizeof fb);
+                        uint16_t want = (uint16_t)((fb + 0x7FFFu +
+                                                    ((fb >> 16) & 1u)) >> 16);
+                        if (bu[j] != want) {
+                            if (first == n) first = j;
+                            nd++;
+                        }
+                    }
+                    fprintf(stderr, "DBG L6 post-submit slot[%d] vs cpu: ndiff %llu first %llu max %.4g\n",
+                            wk, (unsigned long long)nd,
+                            (unsigned long long)first, mx);
+                }
+                free(bu);
+                free(cpu);
+            }
+        }
+        if (ok && getenv("H3I_DEBUG_TE")) {
+            uint16_t *row = (uint16_t *)malloc(
+                (size_t)TEXT_HIDDEN * sizeof *row);
+            if (row != NULL &&
+                h3i_gpu_tensor_read_bf16(hidden, row, TEXT_HIDDEN)) {
+                double s = 0.0;
+                for (size_t j = 0; j < TEXT_HIDDEN; j++) {
+                    uint32_t bits = (uint32_t)row[j] << 16;
+                    float fv;
+                    memcpy(&fv, &bits, sizeof fv);
+                    s += (double)fv * fv;
+                }
+                fprintf(stderr, "DBG TE layer %d row0 rms %.3f\n", layer,
+                        sqrt(s / (double)TEXT_HIDDEN));
+            }
+            free(row);
         }
         if (ok && progress) progress(layer + 1, TEXT_LAYERS, progress_opaque);
     }
