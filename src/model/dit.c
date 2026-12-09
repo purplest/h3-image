@@ -54,43 +54,6 @@ static h3i_gpu_tensor *load_res(h3i_dit *d, const char *name, int dtype,
 /* One token-refiner block (SPEC §3.8): plain pre-norm, no AdaLN, no RoPE
  * (rope_half = 0). The block's weights load per refine and are freed after
  * (SPEC §8.1 "loaded, freed after refining"). Returns 0/1. */
-static double bf16_dbg(uint16_t h)
-{
-    uint32_t bits = (uint32_t)h << 16;
-    float f;
-    memcpy(&f, &bits, sizeof f);
-    return f;
-}
-
-static void dump_refined_stats(h3i_dit *d, const char *label, size_t T)
-{
-    uint16_t *buf = malloc(T * H3I_DIT_HIDDEN * sizeof *buf);
-    if (buf == NULL ||
-        !h3i_gpu_tensor_read_bf16(d->refined, buf, T * H3I_DIT_HIDDEN)) {
-        free(buf);
-        return;
-    }
-    double sum = 0.0;
-    for (size_t di = 0; di < T * H3I_DIT_HIDDEN; di++) {
-        double v = bf16_dbg(buf[di]);
-        sum += v * v;
-    }
-    fprintf(stderr, "DBG refined[%s] rms %.4f rows:", label,
-            sqrt(sum / (double)(T * H3I_DIT_HIDDEN)));
-    for (size_t dr = 0; dr < T && dr < 64; dr++) {
-        double s = 0.0;
-        for (size_t dj = 0; dj < H3I_DIT_HIDDEN; dj++) {
-            double v = bf16_dbg(buf[dr * H3I_DIT_HIDDEN + dj]);
-            s += v * v;
-        }
-        fprintf(stderr, " %.3f", sqrt(s / (double)H3I_DIT_HIDDEN));
-    }
-    fputc('\n', stderr);
-    free(buf);
-}
-
-
-
 static int refine_one_block(h3i_dit *d, unsigned i, char *error,
                             size_t error_size)
 {
@@ -649,24 +612,6 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
     if (d->progress) {
         d->progress("refine text", 0, 1, d->progress_opaque);
     }
-    if (getenv("H3I_DEBUG_DUMPREFINE") != NULL) {
-        double sum = 0.0;
-        for (size_t i = 0; i < T * DIT_TEXT_DIM; i++) {
-            double v = bf16_dbg(text_bf16[i]);
-            sum += v * v;
-        }
-        fprintf(stderr, "DBG raw text rms %.4f rows:",
-                sqrt(sum / (double)(T * DIT_TEXT_DIM)));
-        for (size_t dr = 0; dr < T && dr < 64; dr++) {
-            double s = 0.0;
-            for (size_t dj = 0; dj < DIT_TEXT_DIM; dj++) {
-                double v = bf16_dbg(text_bf16[dr * DIT_TEXT_DIM + dj]);
-                s += v * v;
-            }
-            fprintf(stderr, " %.3f", sqrt(s / (double)DIT_TEXT_DIM));
-        }
-        fputc('\n', stderr);
-    }
     text = h3i_gpu_tensor_from_bf16(d->gpu, text_bf16, T * DIT_TEXT_DIM);
     if (text == NULL) {
         h3i_fail(error, error_size, "DiT denoise: cannot upload text: %s",
@@ -681,33 +626,9 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
         "condition projection");
     TRY(h3i_gpu_submit(d->gpu), "submit condition projection");
     tfree(&text);
-    if (getenv("H3I_DEBUG_DUMPREFINE") != NULL) {
-        dump_refined_stats(d, "cond", T);
-    }
-    /* Debug ablations (H3I_DEBUG_*), used to bisect the conditioning
-     * path while investigating wrong-content images. */
-    const char *no_refine = getenv("H3I_DEBUG_NOREFINE");
-    const char *zero_text = getenv("H3I_DEBUG_ZERO_TEXT");
-    if (ok && zero_text != NULL) {
-        static const uint16_t zeros[4096] = {0};
-        ok = 1;
-        for (size_t r = 0; r < T && ok; r += 4096) {
-            size_t n = (T - r < 4096) ? (T - r) : 4096;
-            ok = h3i_gpu_tensor_write_bf16_range(
-                d->refined, r * H3I_DIT_HIDDEN, zeros,
-                n * H3I_DIT_HIDDEN);
-        }
-    }
     for (unsigned i = 0; i < DIT_REFINER_BLOCKS && ok; i++) {
-        if (no_refine != NULL) {
-            break;
-        }
         ok = refine_one_block(d, i, error, error_size);
     }
-    if (getenv("H3I_DEBUG_DUMPREFINE") != NULL && ok) {
-        dump_refined_stats(d, "final", T);
-    }
-
     if (ok) {
         TRY(h3i_gpu_begin(d->gpu), "begin refiner final norm");
         TRY(h3i_gpu_rms_norm_bf16(d->gpu, d->refined, d->refined,
@@ -829,8 +750,8 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                       (double)image_rows[R * DIT_VIDEO_PATCH + i];
             }
             fprintf(stderr, "DBG step %d: v rms %.6f  x rms %.6f\n", s,
-                    sqrt(sv / (double)(N * DIT_VIDEO_PATCH)),
-                    sqrt(sx / (double)(N * DIT_VIDEO_PATCH)));
+                    sqrt(sv / (N * DIT_VIDEO_PATCH)),
+                    sqrt(sx / (N * DIT_VIDEO_PATCH)));
         }
         /* Euler velocity update (SPEC §3.12): two separately rounded
          * F32 ops; the reference rows are never touched. */

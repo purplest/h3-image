@@ -6,7 +6,6 @@
 #include "weights/gguf.h"
 
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -253,13 +252,6 @@ int h3i_stream_acquire(h3i_stream *s, size_t layer, h3i_gpu_tensor **out,
                 if (!ok) return 0;
                 s->loaded[s->job_set] = (int)next;
             }
-        }
-    }
-    if (getenv("H3I_DEBUG_STREAM") && layer == 6) {
-        for (size_t i = 0; i < s->per_layer; i++) {
-            fprintf(stderr, "DBG stream rec[%zu*%zu+%zu] = %s\n", layer,
-                    s->per_layer, i,
-                    s->recs[layer * s->per_layer + i]->name);
         }
     }
     for (size_t i = 0; i < s->per_layer; i++) {
