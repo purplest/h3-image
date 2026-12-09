@@ -128,12 +128,44 @@ int main(void)
     int ra = run_once(gpu, 0, text, rows_a, err, sizeof err);
     CHECK(ra == 1, "streamed denoise: %s", err);
 
+    /* Intra-mode determinism: a second streamed run guards against
+     * nondeterminism hiding inside one mode (mode-pair divergence
+     * otherwise has only one comparison to land on). */
+    const size_t nelem_dbg = IMG_ROWS * 96;
+    float rows_c[IMG_ROWS * 96];
+    memcpy(rows_c, noise, sizeof rows_c);
+    err[0] = '\0';
+    int rc2 = run_once(gpu, 0, text, rows_c, err, sizeof err);
+    CHECK(rc2 == 1, "streamed repeat: %s", err);
+    {
+        size_t nd = 0, fi = nelem_dbg;
+        for (size_t i = 0; i < nelem_dbg; i++) {
+            if (rows_a[i] != rows_c[i]) { if (fi == nelem_dbg) fi = i; nd++; }
+        }
+        printf("DBG streamed-vs-streamed: %zu/%zu differ, first %zu\n",
+               nd, nelem_dbg, fi);
+    }
+
     err[0] = '\0';
     int rb = run_once(gpu, 1, text, rows_b, err, sizeof err);
     CHECK(rb == 1, "resident denoise: %s", err);
 
-    CHECK(memcmp(rows_a, rows_b, sizeof rows_a) == 0,
-          "A7: streamed == resident bit-identical");
+    size_t nelem = IMG_ROWS * 96;
+    size_t ndiff = 0, first = nelem;
+    for (size_t i = 0; i < nelem; i++) {
+        if (rows_a[i] != rows_b[i]) {
+            if (first == nelem) {
+                first = i;
+            }
+            ndiff++;
+        }
+    }
+    CHECK(ndiff == 0,
+          "A7: streamed == resident bit-identical (%zu/%zu differ; first "
+          "%zu: %.9g vs %.9g)",
+          ndiff, nelem, first,
+          first < nelem ? rows_a[first] : 0.0f,
+          first < nelem ? rows_b[first] : 0.0f);
 
     int finite = 1;
     for (size_t i = 0; i < IMG_ROWS * 96; i++) {

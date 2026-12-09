@@ -76,6 +76,16 @@ static int refine_one_block(h3i_dit *d, unsigned i, char *error,
         }                                                                     \
     } while (0)
 
+    /* Conversion-capable loads encode into the caller's open command
+     * buffer (SPEC §4.4), so open it before loading the block weights. */
+    ok = h3i_gpu_begin(d->gpu) != 0;
+    if (!ok) {
+        if (error != NULL && *error == '\0') {
+            h3i_fail(error, error_size, "begin refiner block: %s",
+                     h3i_gpu_error(d->gpu));
+        }
+        goto cleanup;
+    }
     snprintf(nm, sizeof nm, "token_refiner.blocks.%u.norm1.weight", i);
     wn1 = load_res(d, nm, H3I_TYPE_BF16, H3I_DIT_HIDDEN, error, error_size);
     snprintf(nm, sizeof nm, "token_refiner.blocks.%u.norm2.weight", i);
@@ -105,7 +115,6 @@ static int refine_one_block(h3i_dit *d, unsigned i, char *error,
     }
 
     size_t T = d->layout->text_rows;
-    TOP(h3i_gpu_begin(d->gpu), "begin refiner block");
     TOP(h3i_gpu_rms_norm_bf16(d->gpu, d->r_norm, d->refined, wn1,
                               (uint32_t)T, H3I_DIT_HIDDEN, DIT_EPS),
         "refiner attention norm");
@@ -182,6 +191,8 @@ static int dit_head_project(h3i_dit *d, int s, float *v, char *error,
     } while (0)
 
     const h3i_gpu_tensor *ftab = h3i_modulation_final(d->mod);
+    /* The last block's submit closed the command buffer. */
+    TOH(h3i_gpu_begin(d->gpu), "begin DiT head");
     TOH(h3i_gpu_adaln_bf16_offset(d->gpu, d->final_out, d->hidden,
                                   (T + R) * H3I_DIT_HIDDEN, d->final_norm,
                                   ftab, d->final_maps[s], (uint32_t)N,
@@ -341,8 +352,35 @@ h3i_dit *h3i_dit_load(h3i_gpu *gpu, const h3i_source *source,
         goto fail;
     }
     h3i_rope_tables(layout->positions, seq, inv_freq, cb, sb);
-    d->rope_cos = h3i_gpu_tensor_from_bf16(gpu, cb, rope_n);
-    d->rope_sin = h3i_gpu_tensor_from_bf16(gpu, sb, rope_n);
+    /* The spec-exact kernel (kernels.metal h3i_qkv_rope_bf16) indexes its
+     * tables with row stride 2*rope_half and reads the first rope_half
+     * entries of each row, while h3i_rope_tables yields [rows][rope_half]
+     * (SPEC §3.5). Expand to the kernel's stride; the padding halves are
+     * never read. */
+    size_t rope_stride = 2 * DIT_ROPE_HALF;
+    size_t rope_up = seq * rope_stride;
+    uint16_t *cosx = (uint16_t *)malloc(rope_up * sizeof *cosx);
+    uint16_t *sinx = (uint16_t *)malloc(rope_up * sizeof *sinx);
+    if (cosx == NULL || sinx == NULL) {
+        h3i_fail(error, error_size, "h3i_dit_load: out of memory");
+        free(cosx);
+        free(sinx);
+        goto fail;
+    }
+    for (size_t row = 0; row < seq; row++) {
+        memcpy(cosx + row * rope_stride, cb + row * DIT_ROPE_HALF,
+               DIT_ROPE_HALF * sizeof *cb);
+        memset(cosx + row * rope_stride + DIT_ROPE_HALF, 0,
+               DIT_ROPE_HALF * sizeof *cb);
+        memcpy(sinx + row * rope_stride, sb + row * DIT_ROPE_HALF,
+               DIT_ROPE_HALF * sizeof *sb);
+        memset(sinx + row * rope_stride + DIT_ROPE_HALF, 0,
+               DIT_ROPE_HALF * sizeof *sb);
+    }
+    d->rope_cos = h3i_gpu_tensor_from_bf16(gpu, cosx, rope_up);
+    d->rope_sin = h3i_gpu_tensor_from_bf16(gpu, sinx, rope_up);
+    free(cosx);
+    free(sinx);
     free(cb);
     free(sb);
     if (d->rope_cos == NULL || d->rope_sin == NULL) {
