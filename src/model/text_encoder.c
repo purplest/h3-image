@@ -1,9 +1,16 @@
+/* Qwen3-VL text encoder (SPEC §4.2): the first 50 of the released 64
+ * language layers; output = the residual stream after layer 50, with no
+ * final norm. Weights load through the spec weight source and the layer
+ * streamer (SPEC §2.7: 50 layers x 11 tensors, always streamed), one
+ * layer per command buffer so streamed runs satisfy the acquire ordering
+ * contract. */
 #include "model/text_encoder.h"
 
-#include "weights/weights.h"
+#include "weights/gguf.h"
+#include "weights/source.h"
+#include "weights/stream.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,11 +27,27 @@ enum {
     TEXT_QUERY_DIM = TEXT_QUERY_HEADS * TEXT_HEAD_DIM,
     TEXT_KV_DIM = TEXT_KV_HEADS * TEXT_HEAD_DIM,
     TEXT_ROPE_HALF = TEXT_HEAD_DIM / 2,
-    TEXT_DEFERRED_WEIGHTS = 1 + TEXT_LAYERS * 11
+    TEXT_MAX_TOKENS = 65536,
+    TEXT_LAYER_WEIGHTS = 11
 };
 
 static const float TEXT_RMS_EPSILON = 1e-6f;
 static const float TEXT_ROPE_THETA = 5000000.0f;
+
+/* Per-layer weight names, layer-major for the streamer (SPEC §2.7). */
+static const char *TEXT_LAYER_SUFFIXES[TEXT_LAYER_WEIGHTS] = {
+    "input_layernorm.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "self_attn.o_proj.weight",
+    "post_attention_layernorm.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+};
 
 static float round_bf16(float value) {
     uint32_t bits;
@@ -49,37 +72,6 @@ typedef struct {
     h3i_gpu_tensor *down;
 } text_layer_weights;
 
-typedef struct {
-    const h3i_weight_store *store;
-    h3i_gpu *gpu;
-    h3i_gpu_tensor *deferred[TEXT_DEFERRED_WEIGHTS];
-    size_t deferred_count;
-    char *error;
-    size_t error_size;
-} load_context;
-
-typedef struct {
-    const h3i_weight_store *store;
-    int layer;
-    text_layer_weights *weights;
-    int lane;
-    int lanes;
-    int ok;
-    char error[512];
-} text_layer_prefetch;
-
-typedef struct {
-    int occupied;
-    int active;
-    int layer;
-    int lanes;
-    load_context load;
-    text_layer_weights weights;
-    text_layer_prefetch prefetch[8];
-    pthread_t threads[8];
-    int started[8];
-} text_prefetch_slot;
-
 static void fail(char *error, size_t error_size, const char *format, ...) {
     if (!error || !error_size) return;
     va_list arguments;
@@ -88,312 +80,8 @@ static void fail(char *error, size_t error_size, const char *format, ...) {
     va_end(arguments);
 }
 
-static h3i_gpu_tensor *defer(load_context *load, h3i_gpu_tensor *tensor) {
-    if (!tensor) return NULL;
-    if (load->deferred_count >= TEXT_DEFERRED_WEIGHTS) {
-        fail(load->error, load->error_size, "Qwen deferred weight registry overflow");
-        h3i_gpu_tensor_free(tensor);
-        return NULL;
-    }
-    load->deferred[load->deferred_count++] = tensor;
-    return tensor;
-}
-
-static void retire_deferred(load_context *load) {
-    for (size_t index = 0; index < load->deferred_count; index++)
-        h3i_gpu_tensor_free(load->deferred[index]);
-    load->deferred_count = 0;
-}
-
-static h3i_gpu_tensor *load_1d(load_context *load, const char *name,
-                              uint64_t width) {
-    uint64_t shape[] = {width};
-    return defer(load, h3i_weight_load_bf16(load->store, load->gpu, name, 1,
-                                            shape, load->error,
-                                            load->error_size));
-}
-
-static h3i_gpu_tensor *load_2d(load_context *load, const char *name,
-                              uint64_t rows, uint64_t columns) {
-    uint64_t shape[] = {rows, columns};
-    return defer(load, h3i_weight_load_bf16(load->store, load->gpu, name, 2,
-                                            shape, load->error,
-                                            load->error_size));
-}
-
-static int text_prefetch_threads(void) {
-    const char *value = getenv("H3I_QWEN_PREFETCH");
-    if (!value || !*value) return 8;
-    if (!strcmp(value, "0")) return 0;
-    char *tail = NULL;
-    long threads = strtol(value, &tail, 10);
-    if (!tail || *tail || threads < 1) threads = 1;
-    if (threads > 8) threads = 8;
-    return (int)threads;
-}
-
-static int text_prefetch_depth(const h3i_gpu *gpu) {
-    const char *value = getenv("H3I_QWEN_PREFETCH_DEPTH");
-    if (!value || !*value) return h3i_gpu_is_m5(gpu) ? 3 : 2;
-    char *tail = NULL;
-    long depth = strtol(value, &tail, 10);
-    if (!tail || *tail || depth < 1) depth = 1;
-    if (depth > 6) depth = 6;
-    return (int)depth;
-}
-
-static int layer_weights_load(load_context *load, int layer,
-                              text_layer_weights *weights) {
-    char prefix[96];
-    int length = snprintf(prefix, sizeof(prefix),
-                          "model.language_model.layers.%d.", layer);
-    if (length < 0 || (size_t)length >= sizeof(prefix)) {
-        fail(load->error, load->error_size, "cannot format Qwen layer name");
-        return 0;
-    }
-#define LOAD_1D(field, suffix, width) do {                                      \
-    char name[192];                                                             \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                     \
-    weights->field = load_1d(load, name, width);                                \
-    if (!weights->field) return 0;                                              \
-} while (0)
-#define LOAD_2D(field, suffix, rows, columns) do {                              \
-    char name[192];                                                             \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                     \
-    weights->field = load_2d(load, name, rows, columns);                        \
-    if (!weights->field) return 0;                                              \
-} while (0)
-    LOAD_1D(input_norm, "input_layernorm.weight", TEXT_HIDDEN);
-    LOAD_2D(query, "self_attn.q_proj.weight", TEXT_QUERY_DIM, TEXT_HIDDEN);
-    LOAD_2D(key, "self_attn.k_proj.weight", TEXT_KV_DIM, TEXT_HIDDEN);
-    LOAD_2D(value, "self_attn.v_proj.weight", TEXT_KV_DIM, TEXT_HIDDEN);
-    LOAD_1D(query_norm, "self_attn.q_norm.weight", TEXT_HEAD_DIM);
-    LOAD_1D(key_norm, "self_attn.k_norm.weight", TEXT_HEAD_DIM);
-    LOAD_2D(attention_output, "self_attn.o_proj.weight", TEXT_HIDDEN,
-            TEXT_QUERY_DIM);
-    LOAD_1D(post_norm, "post_attention_layernorm.weight", TEXT_HIDDEN);
-    LOAD_2D(gate, "mlp.gate_proj.weight", TEXT_INTERMEDIATE, TEXT_HIDDEN);
-    LOAD_2D(up, "mlp.up_proj.weight", TEXT_INTERMEDIATE, TEXT_HIDDEN);
-    LOAD_2D(down, "mlp.down_proj.weight", TEXT_HIDDEN, TEXT_INTERMEDIATE);
-#undef LOAD_1D
-#undef LOAD_2D
-    return 1;
-}
-
-static h3i_gpu_tensor *allocate_bf16(load_context *load, size_t elements) {
-    h3i_gpu_tensor *tensor = defer(
-        load, h3i_gpu_tensor_new_bf16(load->gpu, elements));
-    if (!tensor) {
-        fail(load->error, load->error_size,
-             "cannot allocate prefetched Qwen weight: %s",
-             h3i_gpu_error(load->gpu));
-    }
-    return tensor;
-}
-
-static int layer_weights_allocate(load_context *load,
-                                  text_layer_weights *weights) {
-#define ALLOCATE(field, elements) do {                                         \
-    weights->field = allocate_bf16(load, (elements));                          \
-    if (!weights->field) return 0;                                              \
-} while (0)
-    ALLOCATE(input_norm, TEXT_HIDDEN);
-    ALLOCATE(query, (size_t)TEXT_QUERY_DIM * TEXT_HIDDEN);
-    ALLOCATE(key, (size_t)TEXT_KV_DIM * TEXT_HIDDEN);
-    ALLOCATE(value, (size_t)TEXT_KV_DIM * TEXT_HIDDEN);
-    ALLOCATE(query_norm, TEXT_HEAD_DIM);
-    ALLOCATE(key_norm, TEXT_HEAD_DIM);
-    ALLOCATE(attention_output, (size_t)TEXT_HIDDEN * TEXT_QUERY_DIM);
-    ALLOCATE(post_norm, TEXT_HIDDEN);
-    ALLOCATE(gate, (size_t)TEXT_INTERMEDIATE * TEXT_HIDDEN);
-    ALLOCATE(up, (size_t)TEXT_INTERMEDIATE * TEXT_HIDDEN);
-    ALLOCATE(down, (size_t)TEXT_HIDDEN * TEXT_INTERMEDIATE);
-#undef ALLOCATE
-    return 1;
-}
-
-static int read_weight_bf16(const h3i_weight_store *store, const char *name,
-                            int ndim, const uint64_t *shape,
-                            h3i_gpu_tensor *destination,
-                            char *error, size_t error_size) {
-    const h3i_tensor_rec *tensor = h3i_weight_find(store, name);
-    if (!tensor) {
-        fail(error, error_size, "required weight is absent: %s", name);
-        return 0;
-    }
-    if (tensor->type != H3I_TYPE_BF16 || tensor->ndim != ndim) {
-        fail(error, error_size,
-             "weight %s has dtype/rank %s/%d, expected BF16/%d", name,
-             h3i_type_name(tensor->type), tensor->ndim, ndim);
-        return 0;
-    }
-    uint64_t elements = 1;
-    for (int dimension = 0; dimension < ndim; dimension++) {
-        if (tensor->shape[dimension] != shape[dimension]) {
-            fail(error, error_size,
-                 "weight %s shape mismatch at dimension %d", name,
-                 dimension);
-            return 0;
-        }
-        if (shape[dimension] && elements > UINT64_MAX / shape[dimension]) {
-            fail(error, error_size, "weight %s shape overflows", name);
-            return 0;
-        }
-        elements *= shape[dimension];
-    }
-    if (elements > SIZE_MAX ||
-        !h3i_gpu_tensor_read_file_bf16(destination, tensor->path,
-                                      tensor->offset, (size_t)elements,
-                                      error, error_size)) {
-        if (error && error_size && !error[0])
-            fail(error, error_size, "cannot prefetch %s", name);
-        return 0;
-    }
-    return 1;
-}
-
-static int layer_weights_read_lane(const h3i_weight_store *store, int layer,
-                                   text_layer_weights *weights,
-                                   int lane, int lanes,
-                                   char *error, size_t error_size) {
-    char prefix[96];
-    int length = snprintf(prefix, sizeof(prefix),
-                          "model.language_model.layers.%d.", layer);
-    if (length < 0 || (size_t)length >= sizeof(prefix)) {
-        fail(error, error_size, "cannot format Qwen layer name");
-        return 0;
-    }
-#define READ_1D(field, suffix, width) do {                                     \
-    int selected = item++ % lanes == lane;                                     \
-    char name[192];                                                             \
-    uint64_t shape[] = {width};                                                 \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    if (selected && !read_weight_bf16(                                         \
-                          store, name, 1, shape, weights->field,               \
-                          error, error_size)) return 0;                         \
-} while (0)
-#define READ_2D(field, suffix, rows, columns) do {                             \
-    int selected = item++ % lanes == lane;                                     \
-    char name[192];                                                             \
-    uint64_t shape[] = {rows, columns};                                         \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    if (selected && !read_weight_bf16(                                         \
-                          store, name, 2, shape, weights->field,               \
-                          error, error_size)) return 0;                         \
-} while (0)
-    int item = 0;
-    READ_1D(input_norm, "input_layernorm.weight", TEXT_HIDDEN);
-    READ_2D(query, "self_attn.q_proj.weight", TEXT_QUERY_DIM, TEXT_HIDDEN);
-    READ_2D(key, "self_attn.k_proj.weight", TEXT_KV_DIM, TEXT_HIDDEN);
-    READ_2D(value, "self_attn.v_proj.weight", TEXT_KV_DIM, TEXT_HIDDEN);
-    READ_1D(query_norm, "self_attn.q_norm.weight", TEXT_HEAD_DIM);
-    READ_1D(key_norm, "self_attn.k_norm.weight", TEXT_HEAD_DIM);
-    READ_2D(attention_output, "self_attn.o_proj.weight", TEXT_HIDDEN,
-            TEXT_QUERY_DIM);
-    READ_1D(post_norm, "post_attention_layernorm.weight", TEXT_HIDDEN);
-    READ_2D(gate, "mlp.gate_proj.weight", TEXT_INTERMEDIATE, TEXT_HIDDEN);
-    READ_2D(up, "mlp.up_proj.weight", TEXT_INTERMEDIATE, TEXT_HIDDEN);
-    READ_2D(down, "mlp.down_proj.weight", TEXT_HIDDEN, TEXT_INTERMEDIATE);
-#undef READ_1D
-#undef READ_2D
-    return 1;
-}
-
-static void *layer_prefetch_main(void *opaque) {
-    text_layer_prefetch *prefetch = opaque;
-    prefetch->ok = layer_weights_read_lane(
-        prefetch->store, prefetch->layer, prefetch->weights,
-        prefetch->lane, prefetch->lanes,
-        prefetch->error, sizeof(prefetch->error));
-    return NULL;
-}
-
-static void prefetch_slot_retire(text_prefetch_slot *slot) {
-    if (!slot || !slot->occupied) return;
-    if (slot->active) {
-        for (int lane = 0; lane < slot->lanes; lane++) {
-            if (slot->started[lane])
-                pthread_join(slot->threads[lane], NULL);
-        }
-    }
-    retire_deferred(&slot->load);
-    memset(slot, 0, sizeof(*slot));
-}
-
-static int prefetch_slot_start(text_prefetch_slot *slot,
-                               const h3i_weight_store *store, h3i_gpu *gpu,
-                               int layer, int lanes,
-                               char *error, size_t error_size) {
-    if (!slot || slot->occupied || lanes < 1 || lanes > 8) return 0;
-    memset(slot, 0, sizeof(*slot));
-    slot->occupied = 1;
-    slot->active = 1;
-    slot->layer = layer;
-    slot->lanes = lanes;
-    slot->load.store = store;
-    slot->load.gpu = gpu;
-    slot->load.error = error;
-    slot->load.error_size = error_size;
-    if (!layer_weights_allocate(&slot->load, &slot->weights)) {
-        prefetch_slot_retire(slot);
-        return 0;
-    }
-    for (int lane = 0; lane < lanes; lane++) {
-        text_layer_prefetch *prefetch = &slot->prefetch[lane];
-        prefetch->store = store;
-        prefetch->layer = layer;
-        prefetch->weights = &slot->weights;
-        prefetch->lane = lane;
-        prefetch->lanes = lanes;
-        if (pthread_create(&slot->threads[lane], NULL,
-                           layer_prefetch_main, prefetch) == 0) {
-            slot->started[lane] = 1;
-        } else {
-            prefetch->ok = layer_weights_read_lane(
-                store, layer, &slot->weights, lane, lanes,
-                prefetch->error, sizeof(prefetch->error));
-        }
-    }
-    return 1;
-}
-
-static int prefetch_slot_take(text_prefetch_slot *slot,
-                              load_context *load,
-                              text_layer_weights *weights,
-                              char *error, size_t error_size) {
-    if (!slot || !slot->occupied || !load || !weights) return 0;
-    if (slot->active) {
-        for (int lane = 0; lane < slot->lanes; lane++) {
-            if (slot->started[lane])
-                pthread_join(slot->threads[lane], NULL);
-        }
-        slot->active = 0;
-    }
-    for (int lane = 0; lane < slot->lanes; lane++) {
-        if (!slot->prefetch[lane].ok) {
-            fail(error, error_size,
-                 "Qwen layer %d prefetch lane %d failed: %s",
-                 slot->layer, lane,
-                 slot->prefetch[lane].error[0] ?
-                     slot->prefetch[lane].error : "unknown error");
-            prefetch_slot_retire(slot);
-            return 0;
-        }
-    }
-    *load = slot->load;
-    *weights = slot->weights;
-    slot->load.deferred_count = 0;
-    memset(slot, 0, sizeof(*slot));
-    return 1;
-}
-
-static void prefetch_slots_retire(text_prefetch_slot *slots, int count) {
-    for (int index = 0; index < count; index++)
-        prefetch_slot_retire(&slots[index]);
-}
-
-static int gpu_operation(h3i_gpu *gpu, int ok, char *error, size_t error_size,
-                         const char *operation, int layer) {
+static int gpu_operation(h3i_gpu *gpu, int ok, char *error,
+                         size_t error_size, const char *operation, int layer) {
     if (ok) return 1;
     if (layer >= 0) {
         fail(error, error_size, "Qwen layer %d %s failed: %s", layer,
@@ -480,25 +168,11 @@ static int text_encode_bf16_impl(
                         h3i_text_progress progress, void *progress_opaque,
                         h3i_text_embedding *output,
                         char *error, size_t error_size) {
-    if (output) memset(output, 0, sizeof(*output));
-    if (!weight_directory || !shader_source_path || !token_ids || !token_count ||
-        !output || token_count > UINT32_MAX ||
-        layer_count < 1 || layer_count > TEXT_LAYERS ||
-        token_count > UINT32_MAX / TEXT_HIDDEN ||
-        token_count > UINT32_MAX / TEXT_INTERMEDIATE) {
-        fail(error, error_size, "invalid Qwen text encoder arguments");
+    if (!weight_directory || !shader_source_path || !token_ids ||
+        token_count == 0 || token_count > TEXT_MAX_TOKENS ||
+        layer_count < 1 || layer_count > TEXT_LAYERS) {
+        fail(error, error_size, "invalid Qwen encode request");
         return 0;
-    }
-    for (size_t index = 0; index < token_count; index++) {
-        if (token_ids[index] >= TEXT_VOCAB) {
-            fail(error, error_size, "Qwen token ID %u is outside the vocabulary",
-                 token_ids[index]);
-            return 0;
-        }
-        if (tags && tags[index] > 2) {
-            fail(error, error_size, "Qwen presentation tag is invalid");
-            return 0;
-        }
     }
     size_t span_cursor = 0;
     for (size_t index = 0; index < span_count; index++) {
@@ -513,16 +187,17 @@ static int text_encode_bf16_impl(
         span_cursor = span->start + span->tokens;
     }
 
-    h3i_weight_store *store = h3i_weight_store_open(weight_directory, error,
-                                                   error_size);
-    if (!store) return 0;
+    h3i_source source;
+    memset(&source, 0, sizeof source);
+    if (!h3i_source_add(&source, weight_directory, error, error_size)) {
+        return 0;
+    }
     h3i_gpu *gpu = h3i_gpu_create(shader_source_path, error, error_size);
     if (!gpu) {
-        h3i_weight_store_free(store);
+        h3i_source_free(&source);
         return 0;
     }
     h3i_gpu_profile_set_label(gpu, "Qwen text encoder");
-    load_context load = {store, gpu, {NULL}, 0, error, error_size};
     uint32_t tokens = (uint32_t)token_count;
     size_t hidden_count = token_count * TEXT_HIDDEN;
     size_t query_count = token_count * TEXT_QUERY_DIM;
@@ -536,7 +211,7 @@ static int text_encode_bf16_impl(
         free(cosines);
         free(sines);
         h3i_gpu_free(gpu);
-        h3i_weight_store_free(store);
+        h3i_source_free(&source);
         return 0;
     }
     float inverse_frequency[TEXT_ROPE_HALF];
@@ -588,7 +263,7 @@ static int text_encode_bf16_impl(
         uint16_t *values = calloc(hidden_count, sizeof(*values));
         if (!values) {
             fail(error, error_size, "out of memory packing Qwen deepstack rows");
-            goto early_cleanup;
+            goto cleanup;
         }
         for (size_t layer = 0; layer < 3; layer++) {
             memset(values, 0, hidden_count * sizeof(*values));
@@ -619,164 +294,137 @@ static int text_encode_bf16_impl(
         goto cleanup;
     }
 
-    h3i_gpu_tensor *embedding_weight = load_2d(
-        &load, "model.language_model.embed_tokens.weight", TEXT_VOCAB,
-        TEXT_HIDDEN);
-    if (!embedding_weight) goto cleanup;
-    if (!gpu_operation(gpu, h3i_gpu_begin(gpu), error, error_size,
-                       "command stream begin", -1) ||
-        !gpu_operation(gpu, h3i_gpu_embedding_bf16(
-                                 gpu, hidden, embedding_weight, ids, tokens,
-                                 TEXT_VOCAB, TEXT_HIDDEN),
-                       error, error_size, "embedding lookup", -1) ||
-        !gpu_operation(gpu, h3i_gpu_submit(gpu), error, error_size,
-                       "embedding stream submit", -1)) {
+    /* Embedding gather: conversion-capable load inside an open command
+     * buffer (SPEC §4.4), then the lookup. */
+    h3i_gpu_tensor *embedding_weight = NULL;
+    ok = gpu_operation(gpu, h3i_gpu_begin(gpu), error, error_size,
+                       "embedding begin", -1);
+    if (ok) {
+        embedding_weight = h3i_source_load(
+            &source, gpu, "model.language_model.embed_tokens.weight",
+            H3I_TYPE_BF16, (uint64_t)TEXT_VOCAB * TEXT_HIDDEN,
+            error, error_size);
+        if (!embedding_weight) ok = 0;
+    }
+    if (ok) {
+        ok = gpu_operation(
+            gpu, h3i_gpu_embedding_bf16(gpu, hidden, embedding_weight, ids,
+                                         tokens, TEXT_VOCAB, TEXT_HIDDEN),
+            error, error_size, "embedding lookup", -1);
+    }
+    if (ok) {
+        ok = gpu_operation(gpu, h3i_gpu_submit(gpu), error, error_size,
+                           "embedding stream submit", -1);
+    }
+    h3i_gpu_tensor_free(embedding_weight);
+    if (ok) {
+        for (size_t index = 0; index < span_count; index++) {
+            const h3i_text_vision_span *span = &spans[index];
+            if (!h3i_gpu_tensor_write_bf16_range(
+                    hidden, span->start * TEXT_HIDDEN, span->embeddings,
+                    span->tokens * TEXT_HIDDEN)) {
+                fail(error, error_size, "cannot splice Qwen vision embeddings");
+                ok = 0;
+                break;
+            }
+        }
+    }
+
+    /* Layer streamer: 50 x 11 tensors, always streamed (SPEC §2.7). */
+    static char names_buf[TEXT_LAYERS][TEXT_LAYER_WEIGHTS][160];
+    const char *names[TEXT_LAYERS * TEXT_LAYER_WEIGHTS];
+    for (int l = 0; l < TEXT_LAYERS; l++) {
+        for (int k = 0; k < TEXT_LAYER_WEIGHTS; k++) {
+            snprintf(names_buf[l][k], sizeof names_buf[l][k],
+                     "model.language_model.layers.%d.%s", l,
+                     TEXT_LAYER_SUFFIXES[k]);
+            names[l * TEXT_LAYER_WEIGHTS + k] = names_buf[l][k];
+        }
+    }
+    h3i_stream *stream = h3i_stream_create(gpu, &source, names, TEXT_LAYERS,
+                                           TEXT_LAYER_WEIGHTS, 0, 0,
+                                           error, error_size);
+    if (!stream) {
+        ok = 0;
         goto cleanup;
     }
-    retire_deferred(&load);
-    for (size_t index = 0; index < span_count; index++) {
-        const h3i_text_vision_span *span = &spans[index];
-        if (!h3i_gpu_tensor_write_bf16_range(
-                hidden, span->start * TEXT_HIDDEN, span->embeddings,
-                span->tokens * TEXT_HIDDEN)) {
-            fail(error, error_size, "cannot splice Qwen vision embeddings");
-            goto cleanup;
+    for (int layer = 0; layer < layer_count && ok; layer++) {
+        h3i_gpu_tensor *w[TEXT_LAYER_WEIGHTS] = {NULL};
+        text_layer_weights weight;
+        ok = gpu_operation(gpu, h3i_gpu_begin(gpu), error, error_size,
+                           "layer stream begin", layer);
+        if (ok) {
+            ok = h3i_stream_acquire(stream, (size_t)layer, w, error,
+                                    error_size);
         }
+        if (ok) {
+            weight.input_norm = w[0];
+            weight.query = w[1];
+            weight.key = w[2];
+            weight.value = w[3];
+            weight.query_norm = w[4];
+            weight.key_norm = w[5];
+            weight.attention_output = w[6];
+            weight.post_norm = w[7];
+            weight.gate = w[8];
+            weight.up = w[9];
+            weight.down = w[10];
+            ok = encode_layer(gpu, &weight, tokens, hidden, norm, query,
+                              key, value, attention_heads, attention_output,
+                              gate, up, mlp_output, rope_cos, rope_sin,
+                              layer, error, error_size);
+        }
+        if (ok && layer < 3 && span_count) {
+            ok = gpu_operation(gpu, h3i_gpu_add_bf16(
+                                   gpu, hidden, hidden, deepstack[layer],
+                                   tokens * TEXT_HIDDEN),
+                               error, error_size, "deepstack residual",
+                               layer);
+        }
+        if (ok) {
+            ok = gpu_operation(gpu, h3i_gpu_submit(gpu), error, error_size,
+                               "layer stream submit", layer);
+        }
+        if (ok && progress) progress(layer + 1, TEXT_LAYERS, progress_opaque);
     }
+    h3i_stream_free(stream);
 
-    int prefetch_threads = text_prefetch_threads();
-    int prefetch_layers = prefetch_threads > 0 && layer_count > 1;
-    int prefetch_depth = prefetch_layers ? text_prefetch_depth(gpu) : 0;
-    text_prefetch_slot slots[6];
-    memset(slots, 0, sizeof(slots));
-    text_layer_weights weights;
-    memset(&weights, 0, sizeof(weights));
-    if (!layer_weights_load(&load, 0, &weights)) goto cleanup;
-    int next_prefetch_layer = 1;
-    for (int index = 0;
-         index < prefetch_depth && next_prefetch_layer < layer_count;
-         index++, next_prefetch_layer++) {
-        if (!prefetch_slot_start(&slots[index], store, gpu,
-                                 next_prefetch_layer, prefetch_threads,
-                                 error, error_size)) {
-            prefetch_slots_retire(slots, prefetch_depth);
+    if (ok) {
+        output->values = malloc(hidden_count * sizeof(*output->values));
+        if (!output->values) {
+            fail(error, error_size, "out of memory reading Qwen output");
+            ok = 0;
             goto cleanup;
         }
-    }
-    for (int layer = 0; layer < layer_count; layer++) {
-        int layer_ok =
-            gpu_operation(gpu, h3i_gpu_begin(gpu), error, error_size,
-                          "layer stream begin", layer) &&
-            encode_layer(gpu, &weights, tokens, hidden, norm, query, key,
-                         value, attention_heads, attention_output, gate, up,
-                         mlp_output, rope_cos, rope_sin, layer,
-                         error, error_size) &&
-            (!(layer < 3 && span_count) ||
-             gpu_operation(gpu, h3i_gpu_add_bf16(
-                 gpu, hidden, hidden, deepstack[layer],
-                 tokens * TEXT_HIDDEN), error, error_size,
-                 "deepstack residual", layer)) &&
-            gpu_operation(gpu, h3i_gpu_submit(gpu), error, error_size,
-                          "layer stream submit", layer);
-
-        retire_deferred(&load);
-        if (!layer_ok) {
-            prefetch_slots_retire(slots, prefetch_depth);
+        if (!h3i_gpu_tensor_read_bf16(hidden, output->values, hidden_count) ||
+            !h3i_gpu_get_stats(gpu, &output->gpu_stats)) {
+            h3i_text_embedding_free(output);
+            fail(error, error_size, "cannot read completed Qwen output");
+            ok = 0;
             goto cleanup;
         }
-        if (progress) progress(layer + 1, TEXT_LAYERS, progress_opaque);
-        if (layer + 1 >= layer_count) continue;
-
-        memset(&weights, 0, sizeof(weights));
-        if (prefetch_layers) {
-            text_prefetch_slot *next = NULL;
-            for (int index = 0; index < prefetch_depth; index++) {
-                if (slots[index].occupied &&
-                    slots[index].layer == layer + 1) {
-                    next = &slots[index];
-                    break;
-                }
-            }
-            if (!next || !prefetch_slot_take(next, &load, &weights,
-                                              error, error_size)) {
-                if (!next)
-                    fail(error, error_size,
-                         "Qwen layer %d is absent from the prefetch ring",
-                         layer + 1);
-                prefetch_slots_retire(slots, prefetch_depth);
+        output->tokens = token_count;
+        output->width = TEXT_HIDDEN;
+        if (tags) {
+            output->tags = malloc(token_count * sizeof(*output->tags));
+            if (!output->tags) {
+                h3i_text_embedding_free(output);
+                fail(error, error_size, "out of memory reading Qwen tags");
+                ok = 0;
                 goto cleanup;
             }
-            if (next_prefetch_layer < layer_count) {
-                if (!prefetch_slot_start(
-                        next, store, gpu, next_prefetch_layer,
-                        prefetch_threads, error, error_size)) {
-                    prefetch_slots_retire(slots, prefetch_depth);
-                    goto cleanup;
-                }
-                next_prefetch_layer++;
-            }
-        } else if (!layer_weights_load(&load, layer + 1, &weights)) {
-            goto cleanup;
+            memcpy(output->tags, tags, token_count * sizeof(*output->tags));
         }
     }
-
-    output->values = malloc(hidden_count * sizeof(*output->values));
-    if (!output->values) {
-        fail(error, error_size, "out of memory reading Qwen output");
-        goto cleanup;
-    }
-    if (!h3i_gpu_tensor_read_bf16(hidden, output->values, hidden_count) ||
-        !h3i_gpu_get_stats(gpu, &output->gpu_stats)) {
-        h3i_text_embedding_free(output);
-        fail(error, error_size, "cannot read completed Qwen output");
-        goto cleanup;
-    }
-    output->tokens = token_count;
-    output->width = TEXT_HIDDEN;
-    if (tags) {
-        output->tags = malloc(token_count * sizeof(*output->tags));
-        if (!output->tags) {
-            h3i_text_embedding_free(output);
-            fail(error, error_size, "out of memory reading Qwen tags");
-            goto cleanup;
-        }
-        memcpy(output->tags, tags, token_count * sizeof(*output->tags));
-    }
-    ok = 1;
-    goto finished;
 
 cleanup:
-    ok = 0;
-finished:
-    retire_deferred(&load);
     for (size_t index = 0; index < sizeof(activations) / sizeof(*activations);
          index++) {
         h3i_gpu_tensor_free(activations[index]);
     }
     h3i_gpu_free(gpu);
-    h3i_weight_store_free(store);
+    h3i_source_free(&source);
     return ok;
-
-early_cleanup:
-    h3i_gpu_tensor_free(ids);
-    h3i_gpu_tensor_free(rope_cos);
-    h3i_gpu_tensor_free(rope_sin);
-    h3i_gpu_tensor_free(hidden);
-    h3i_gpu_tensor_free(norm);
-    h3i_gpu_tensor_free(query);
-    h3i_gpu_tensor_free(key);
-    h3i_gpu_tensor_free(value);
-    h3i_gpu_tensor_free(attention_heads);
-    h3i_gpu_tensor_free(attention_output);
-    h3i_gpu_tensor_free(gate);
-    h3i_gpu_tensor_free(up);
-    h3i_gpu_tensor_free(mlp_output);
-    for (size_t index = 0; index < 3; index++)
-        h3i_gpu_tensor_free(deepstack[index]);
-    retire_deferred(&load);
-    h3i_gpu_free(gpu);
-    h3i_weight_store_free(store);
-    return 0;
 }
 
 int h3i_text_encode_bf16(const char *weight_directory,
@@ -808,8 +456,7 @@ int h3i_text_encode_multimodal_bf16(
     return text_encode_bf16_impl(
         weight_directory, shader_source_path, token_ids, token_count,
         spans, span_count, position_ids, tags, TEXT_LAYERS,
-        progress, progress_opaque,
-        output, error, error_size);
+        progress, progress_opaque, output, error, error_size);
 }
 
 int h3i_text_encode_multimodal_layers_bf16(
