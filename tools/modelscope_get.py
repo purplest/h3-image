@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 
 MS_API = "https://www.modelscope.cn/api/v1/models"
@@ -104,13 +105,26 @@ def fetch_one(repo, source, path, size, sha, dest):
         else:
             base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
             url = "%s/%s/resolve/main/%s" % (base, repo, path)
-        cmd = ["curl", "-sS", "-L", "--fail", "--retry", "3", "--retry-delay", "2",
-               "-C", "-", "-o", part, url]
+        # The ModelScope CDN drops long transfers occasionally (curl 18);
+        # every attempt resumes the .part from its current size.
         print("modelscope_get: downloading %s (%.2f GiB)" % (path, size / 2**30),
               flush=True)
-        rc = subprocess.call(cmd)
+        rc = 1
+        for attempt in range(6):
+            cmd = ["curl", "-sS", "-L", "--fail", "--retry", "5",
+                   "--retry-delay", "2", "--retry-all-errors",
+                   "-C", "-", "-o", part, url]
+            rc = subprocess.call(cmd)
+            if rc == 0:
+                break
+            got = os.path.getsize(part) if os.path.exists(part) else 0
+            print("modelscope_get: %s interrupted (curl exit %d at %.2f/%.2f GiB)"
+                  "; resuming (%d/6)" % (path, rc, got / 2**30, size / 2**30,
+                                         attempt + 1), flush=True)
+            time.sleep(min(30, 2 * (attempt + 1)))
         if rc != 0:
-            print("modelscope_get: FAIL %s (curl exit %d)" % (path, rc), flush=True)
+            print("modelscope_get: FAIL %s (transfer incomplete after retries)"
+                  % path, flush=True)
             return False
     if os.path.getsize(part) != size:
         print("modelscope_get: FAIL %s (size mismatch)" % path, flush=True)
