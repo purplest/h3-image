@@ -59,4 +59,7 @@ float h3i_half_to_f32(uint16_t h);
 void h3i_dequant_block(int type, const uint8_t *block, float *out);
 void h3i_dequant_row(int type, const uint8_t *raw, uint64_t elements, float *out);
 
+/* Human-readable ggml type name ("F32", "Q4_K", …, "unsupported"). */
+const char *h3i_type_name(int type);
+
 #endif /* H3I_WEIGHTS_GGUF_H */

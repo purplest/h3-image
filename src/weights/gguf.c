@@ -670,3 +670,19 @@ void h3i_gguf_close(h3i_gguf *g)
     free(g->path);
     g->path = NULL;
 }
+
+const char *h3i_type_name(int type)
+{
+    switch (type) {
+    case H3I_TYPE_F32:  return "F32";
+    case H3I_TYPE_F16:  return "F16";
+    case H3I_TYPE_BF16: return "BF16";
+    case H3I_TYPE_Q8_0: return "Q8_0";
+    case H3I_TYPE_Q2_K: return "Q2_K";
+    case H3I_TYPE_Q3_K: return "Q3_K";
+    case H3I_TYPE_Q4_K: return "Q4_K";
+    case H3I_TYPE_Q5_K: return "Q5_K";
+    case H3I_TYPE_Q6_K: return "Q6_K";
+    default:            return "unsupported";
+    }
+}

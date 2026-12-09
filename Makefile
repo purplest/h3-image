@@ -76,6 +76,15 @@ build/tests/%.c.o: tests/%.c
 $(TEST_BINS): build/test_%: build/tests/test_%.c.o build/libh3image.a
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+# ggml oracle (A1): compiled with contraction FAST so `dl*q - ml` fuses
+# exactly as ggml does on Apple Silicon (tests/ggml_ref.h); vendored
+# upstream code keeps its own conversion warnings suppressed.
+build/tests/ggml_ref.c.o: tests/ggml_ref.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -ffp-contract=fast -Wno-conversion -c $< -o $@
+
+build/test_gguf: build/tests/ggml_ref.c.o
+
 build/tools/%.c.o: tools/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@

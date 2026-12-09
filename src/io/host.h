@@ -49,4 +49,18 @@ uint32_t h3i_rng_next_u32(h3i_rng *r);
 float h3i_rng_normal(h3i_rng *r);
 void h3i_rng_fill(h3i_rng *r, float *out, size_t n);
 
+/* Euler velocity update (SPEC §3.12): x += (sigma - sigma_next) * v,
+ * two separately-rounded F32 ops. */
+int h3i_euler_velocity_step(float *sample, const float *velocity, size_t count,
+                           float sigma, float sigma_next);
+
+/* Resize interleaved RGB24 with vImage high-quality resampling (SPEC §4.4,
+ * §4.5; Apple-only implementation, ports substitute an equivalent
+ * Lanczos-class resampler). The caller owns *output; identity geometry
+ * still returns an independent copy. */
+int h3i_resize_rgb24_high_quality(const uint8_t *input, int frames,
+                                 int input_width, int input_height,
+                                 int output_width, int output_height,
+                                 uint8_t **output);
+
 #endif /* H3I_IO_HOST_H */

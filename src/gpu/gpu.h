@@ -614,8 +614,6 @@ int h3i_gpu_silu_mul_bf16(h3i_gpu *gpu, h3i_gpu_tensor *output,
                          const h3i_gpu_tensor *gate,
                          const h3i_gpu_tensor *up, uint32_t elements);
 
-#endif
-
 /* ---- h3-image additions (not in h3.c) ---- */
 
 typedef struct {
@@ -669,3 +667,5 @@ int h3i_gpu_gqa_causal_bf16(h3i_gpu *gpu, h3i_gpu_tensor *out,
                             const h3i_gpu_tensor *q, const h3i_gpu_tensor *k,
                             const h3i_gpu_tensor *v, size_t seq, size_t qheads,
                             size_t kvheads, size_t hd, float scale);
+
+#endif /* H3I_GPU_H */
