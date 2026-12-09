@@ -809,7 +809,16 @@ void h3i_gpu_tensor_free(h3i_gpu_tensor *tensor) {
                 stats.live_bytes - object.bytes : 0;
             owner.stats = stats;
         }
-        [object.buffer setPurgeableState:MTLPurgeableStateEmpty];
+        /* Purge hint only when no command buffer is open: a buffer still
+         * referenced by an encoded (uncommitted) command must keep its
+         * contents. h3i_source_load frees its raw staging right after
+         * encoding the convert; with the Empty hint the driver could purge
+         * the staging before the kernel read it — zeroed weights for
+         * tensors above the driver's purge threshold (and intermittent
+         * streamed-vs-resident divergence when it fired mid-run). */
+        if (owner == nil || owner.command == nil) {
+            [object.buffer setPurgeableState:MTLPurgeableStateEmpty];
+        }
         object.buffer = nil;
     }
 }
