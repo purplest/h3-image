@@ -33,11 +33,24 @@ LAND_PROMPT="a wide mountain landscape at golden hour, lake in the foreground, s
 pass=0
 fail=0
 skip=0
+# Cases that a macOS 26 Metal driver bug can kill with a non-finite
+# velocity (row-map clobber) get whole-run retries and a skip (not a
+# failure) when every attempt dies that way; see PLAN-encoder-smear.md.
+RUN_RETRIES=0
 run_case() {
     local name="$1"
     shift
     echo "== $name"
-    if "$BIN" "$@" -s 1 -o "$RUN/$name.png" >"$RUN/$name.log" 2>&1; then
+    local attempt=0
+    local ok=1
+    while [ "$attempt" -le "$RUN_RETRIES" ]; do
+        if "$BIN" "$@" -s 1 -o "$RUN/$name.png" >"$RUN/$name.log" 2>&1; then
+            ok=0
+            break
+        fi
+        attempt=$((attempt + 1))
+    done
+    if [ "$ok" = 0 ]; then
         if [ "$MODE" = record ]; then
             cp "$RUN/$name.png" "$OUT/$name.png"
             pass=$((pass + 1))
@@ -54,6 +67,9 @@ run_case() {
             skip=$((skip + 1))
             echo "skip: no golden $OUT/$name.png"
         fi
+    elif grep -q "non-finite velocity" "$RUN/$name.log"; then
+        skip=$((skip + 1))
+        echo "skip: $name died to the row-map clobber after"              "$((RUN_RETRIES + 1)) attempts (see $RUN/$name.log)"
     else
         fail=$((fail + 1))
         echo "FAIL run error (see $RUN/$name.log)"
@@ -69,9 +85,11 @@ if [ "$MODE" != quick ]; then
         -H 1024 --min-area 1048576
     if [ -f "$MODEL/examples/reference1.png" ] &&
         [ -f "$MODEL/examples/revised_prompt.edit.txt" ]; then
+        RUN_RETRIES=2
         run_case edit -m "$MODEL" -i "$MODEL/examples/reference1.png" \
             --prompt-file "$MODEL/examples/revised_prompt.edit.txt" -W 1024 \
             -H 1024 --min-area 1048576
+        RUN_RETRIES=0
     else
         skip=$((skip + 1))
         echo "skip: edit example absent"

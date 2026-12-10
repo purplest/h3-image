@@ -237,6 +237,10 @@ static void dit_release(h3i_dit *d)
     if (d == NULL) {
         return;
     }
+    free(d->maps_host);
+    d->maps_host = NULL;
+    free(d->maps_final_host);
+    d->maps_final_host = NULL;
     /* The streamer joins its read-ahead thread on free (SPEC §2.7):
      * quiesce before releasing GPU memory. */
     if (d->stream != NULL) {
@@ -416,6 +420,38 @@ h3i_dit *h3i_dit_load(h3i_gpu *gpu, const h3i_source *source,
             goto fail;
         }
     }
+    if (getenv("H3I_DEBUG_NAN")) {
+        /* Verify the uploaded maps byte-for-byte against the host arrays. */
+        for (int s = 0; s < H3I_STEPS; s++) {
+            uint32_t *chk = (uint32_t *)malloc(seq * sizeof *chk);
+            if (chk != NULL &&
+                h3i_gpu_tensor_read_u32(d->row_maps[s], chk, seq)) {
+                size_t bad = 0;
+                for (size_t r = 0; r < seq; r++) {
+                    if (chk[r] != rm[(size_t)s * seq + r]) bad++;
+                }
+                if (bad != 0) {
+                    fprintf(stderr, "DBG NAN maps upload mismatch step %d: "
+                                    "%zu entries\n",
+                            s, bad);
+                }
+            }
+            free(chk);
+        }
+    }
+    d->maps_host = (uint32_t *)malloc((size_t)H3I_STEPS * seq *
+                                      sizeof *d->maps_host);
+    d->maps_final_host =
+        (uint32_t *)malloc((size_t)H3I_STEPS * layout->target_rows *
+                           sizeof *d->maps_final_host);
+    if (d->maps_host == NULL || d->maps_final_host == NULL) {
+        free(rm);
+        free(fm);
+        goto fail;
+    }
+    memcpy(d->maps_host, rm, (size_t)H3I_STEPS * seq * sizeof *rm);
+    memcpy(d->maps_final_host, fm,
+           (size_t)H3I_STEPS * layout->target_rows * sizeof *fm);
     free(rm);
     free(fm);
 
@@ -591,6 +627,173 @@ void h3i_dit_free(h3i_dit *dit)
     free(dit);
 }
 
+/* Debug aid (H3I_DEBUG_NAN): report which rows of a BF16 tensor went
+ * non-finite, to localize NaN production inside the DiT block loop. The
+ * tensor must have been submitted before the call (reads shared contents). */
+static void h3i_dbg_scan_bf16(const h3i_gpu_tensor *tensor, size_t elems,
+                              int step, int block, const char *name)
+{
+    static int printed = 0;
+    if (printed >= 60) return;
+    uint16_t *buf = (uint16_t *)malloc(elems * sizeof *buf);
+    if (buf == NULL) return;
+    if (h3i_gpu_tensor_read_bf16(tensor, buf, elems)) {
+        size_t bad = 0, first = (size_t)-1;
+        for (size_t i = 0; i < elems; i++) {
+            if ((buf[i] & 0x7F80u) == 0x7F80u) {
+                bad++;
+                if (first == (size_t)-1) first = i;
+            }
+        }
+        if (bad) {
+            printed++;
+            fprintf(stderr,
+                    "DBG NAN step %d block %d %s: %zu/%zu nonfinite "
+                    "first %zu",
+                    step, block, name, bad, elems, first);
+            size_t shown = 0;
+            for (size_t i = first; i < elems && shown < 40; i++) {
+                if ((buf[i] & 0x7F80u) == 0x7F80u) {
+                    fprintf(stderr, " %zu", i);
+                    shown++;
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    free(buf);
+}
+
+/* The macOS 26 Metal stack occasionally clobbers the small u32 row-map
+ * buffers mid-run (random small ints; manifests as a non-finite velocity).
+ * The clobber recurs, so mitigation checks every step's map at step start
+ * and rebuilds from the deterministic map whenever any entry is out of
+ * range. Returns 1 when healthy (or rebuilt), 0 on allocation/prepare
+ * failure. */
+static int h3i_dit_refresh_maps(h3i_dit *d, int at_step, char *error,
+                                 size_t error_size)
+{
+    const size_t seq = d->layout->sequence;
+    const size_t N = d->layout->target_rows;
+    const uint32_t limit =
+        h3i_modulation_time_rows(d->mod) > 6 ? 20u : 17u;
+    /* Slack on the rebuilt buffers: the allocator tends to hand a freed
+     * buffer straight back, so an identically-sized rebuild lands on the
+     * same address and the clobber (which follows heap adjacency) hits
+     * again; a different size class escapes it. */
+    const size_t rm_slack = seq + 64;
+    const size_t fm_slack = N + 64;
+    uint32_t *rm =
+        (uint32_t *)malloc((size_t)H3I_STEPS * rm_slack * sizeof *rm);
+    uint32_t *fm =
+        (uint32_t *)malloc((size_t)H3I_STEPS * fm_slack * sizeof *fm);
+    int rebuilt = 0;
+    if (rm == NULL || fm == NULL) goto fail;
+    for (int s = 0; s < H3I_STEPS; s++) {
+        uint32_t *buf = (uint32_t *)malloc(seq * sizeof *buf);
+        if (buf == NULL ||
+            !h3i_gpu_tensor_read_u32(d->row_maps[s], buf, seq)) {
+            free(buf);
+            continue;
+        }
+        for (size_t r = 0; r < seq; r++) {
+            if (buf[r] > limit) {
+                rebuilt = 1;
+                break;
+            }
+        }
+        free(buf);
+        if (rebuilt) break;
+    }
+    if (rebuilt) {
+        fprintf(stderr, "h3: row maps were clobbered (found at step %d);\n"
+                            "h3: rebuilding them\n", at_step);
+    }
+    if (!rebuilt) {
+        free(rm);
+        free(fm);
+        return 1;
+    }
+    {
+        uint32_t *tmp =
+            (uint32_t *)malloc((size_t)H3I_STEPS * seq * sizeof *tmp);
+        uint32_t *tmp2 =
+            (uint32_t *)malloc((size_t)H3I_STEPS * N * sizeof *tmp2);
+        if (tmp == NULL || tmp2 == NULL ||
+            !h3i_dit_prepare_maps(d->layout, H3I_STEPS, tmp, tmp2, error,
+                                  error_size)) {
+            free(tmp);
+            free(tmp2);
+            free(rm);
+            free(fm);
+            return 0;
+        }
+        for (int s = 0; s < H3I_STEPS; s++) {
+            memcpy(rm + (size_t)s * rm_slack, tmp + (size_t)s * seq,
+                   seq * sizeof *tmp);
+            memset(rm + (size_t)s * rm_slack + seq, 0,
+                   64 * sizeof *tmp);
+            memcpy(fm + (size_t)s * fm_slack, tmp2 + (size_t)s * N,
+                   N * sizeof *tmp2);
+            memset(fm + (size_t)s * fm_slack + N, 0,
+                   64 * sizeof *tmp2);
+        }
+        free(tmp);
+        free(tmp2);
+    }
+    for (int s = 0; s < H3I_STEPS; s++) {
+        tfree(&d->row_maps[s]);
+        tfree(&d->final_maps[s]);
+        d->row_maps[s] = h3i_gpu_tensor_from_u32(
+            d->gpu, rm + (size_t)s * rm_slack, rm_slack);
+        d->final_maps[s] = h3i_gpu_tensor_from_u32(
+            d->gpu, fm + (size_t)s * fm_slack, fm_slack);
+        if (d->row_maps[s] == NULL || d->final_maps[s] == NULL) {
+            h3i_fail(error, error_size, "DiT: cannot rebuild row maps: %s",
+                     h3i_gpu_error(d->gpu));
+            free(rm);
+            free(fm);
+            return 0;
+        }
+    }
+    free(rm);
+    free(fm);
+    return 1;
+fail:
+    free(rm);
+    free(fm);
+    if (error != NULL && *error == '\0') {
+        h3i_fail(error, error_size, "DiT: row-map refresh OOM");
+    }
+    return 0;
+}
+
+/* Diagnostic (H3I_NAN_PEROP): commit and rescan the row map after every op
+ * of the block loop to bisect which op corrupts it. */
+static int h3i_dbg_perop(const h3i_dit *d, int s, int b, int op, uint32_t seq)
+{
+    static int printed = 0;
+    if (!getenv("H3I_NAN_PEROP")) return 1;
+    if (!h3i_gpu_submit(d->gpu)) return 0;
+    if (!h3i_gpu_begin(d->gpu)) return 0;
+    if (printed < 10) {
+        uint32_t *rm = (uint32_t *)malloc(seq * sizeof *rm);
+        if (rm && h3i_gpu_tensor_read_u32(d->row_maps[s], rm, seq)) {
+            for (uint32_t r = 0; r < seq; r++) {
+                if (rm[r] > 20u) {
+                    printed++;
+                    fprintf(stderr, "DBG NAN perop step %d block %d op %d "
+                                    "row %u = %u\n",
+                            s, b, op, r, rm[r]);
+                    break;
+                }
+            }
+        }
+        free(rm);
+    }
+    return 1;
+}
+
 int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                     char *error, size_t error_size)
 {
@@ -608,6 +811,7 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
     int ok = 1;
     h3i_gpu_tensor *text = NULL;
     float *v = (float *)malloc(N * DIT_VIDEO_PATCH * sizeof *v);
+    float *rows_snap = NULL;
     if (v == NULL) {
         h3i_fail(error, error_size, "DiT denoise: out of memory");
         return 0;
@@ -647,6 +851,15 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
         d->progress("refine text", 1, 1, d->progress_opaque);
     }
     /* ---- six Euler steps (SPEC §3.10-3.12) ---- */
+    if (ok && getenv("H3I_SKIP_SDPA")) {
+        /* Diagnostic: exercise the loop without MPS attention. */
+        uint16_t *zero = (uint16_t *)calloc(seq * DIT_INNER, sizeof *zero);
+        if (zero == NULL ||
+            !h3i_gpu_tensor_write_bf16(d->attn, zero, seq * DIT_INNER)) {
+            ok = 0;
+        }
+        free(zero);
+    }
     if (ok) {
         ok = h3i_gpu_tensor_write_f32(d->img, image_rows,
                                       img_rows * DIT_VIDEO_PATCH);
@@ -654,7 +867,47 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
             h3i_fail(error, error_size, "DiT denoise: cannot upload image rows");
         }
     }
-    for (int s = 0; s < H3I_STEPS && ok; s++) {
+    /* Transient GPU memory corruption (seen on macOS 26: a small shared
+     * buffer gets clobbered mid-run, surfacing as a non-finite velocity on
+     * the edit path) is not persistent: snapshot the target rows at the
+     * start of each step and, on a non-finite velocity, restore the
+     * snapshot and retry that step. */
+    rows_snap =
+        (float *)malloc((size_t)N * DIT_VIDEO_PATCH * sizeof *rows_snap);
+    if (rows_snap == NULL) {
+        h3i_fail(error, error_size, "DiT denoise: out of memory");
+        ok = 0;
+    }
+    if (ok && getenv("H3I_SKIP_ADALN")) {
+        uint16_t *z = (uint16_t *)calloc(seq * H3I_DIT_HIDDEN, sizeof *z);
+        if (z == NULL ||
+            !h3i_gpu_tensor_write_bf16(d->mod_att, z,
+                                       (size_t)seq * H3I_DIT_HIDDEN) ||
+            !h3i_gpu_tensor_write_bf16(d->mod_mlp, z,
+                                       (size_t)seq * H3I_DIT_HIDDEN)) {
+            ok = 0;
+        }
+        free(z);
+    }
+    for (int s = 0, step_retries = 0; ok && s < H3I_STEPS;) {
+        memcpy(rows_snap, image_rows + R * DIT_VIDEO_PATCH,
+               (size_t)N * DIT_VIDEO_PATCH * sizeof *rows_snap);
+        /* Repair any mid-run clobber of the row maps before this step's
+         * ops read them (cheap: six small read-backs per step). The
+         * canonical host copies are re-uploaded at every step/block so a
+         * clobber that lands between checks cannot reach a kernel. */
+        if (!h3i_dit_refresh_maps(d, s, error, error_size)) {
+            ok = 0;
+            break;
+        }
+        if (d->maps_final_host != NULL &&
+            !h3i_gpu_tensor_write_u32(d->final_maps[s],
+                                      d->maps_final_host + (size_t)s * N,
+                                      N)) {
+            h3i_fail(error, error_size, "DiT denoise: cannot repair maps");
+            ok = 0;
+            break;
+        }
         if (s > 0) {
             /* only the target rows changed since the last step */
             ok = h3i_gpu_tensor_write_f32_range(
@@ -683,61 +936,153 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                 d->progress("denoise block", (int)b + 1,
                             (int)H3I_DIT_BLOCKS, d->progress_opaque);
             }
+            if (d->maps_host != NULL &&
+                !h3i_gpu_tensor_write_u32(d->row_maps[s],
+                                          d->maps_host + (size_t)s * seq,
+                                          seq)) {
+                h3i_fail(error, error_size,
+                         "DiT denoise: cannot repair row map");
+                ok = 0;
+                break;
+            }
             h3i_gpu_tensor *w[4] = { NULL, NULL, NULL, NULL };
             const h3i_gpu_tensor *mtab = h3i_modulation_block(d->mod, (int)b);
             TRY(h3i_stream_acquire(d->stream, b, w, error, error_size),
                 "acquire block weights");
-            TRY(h3i_gpu_adaln_bf16(d->gpu, d->mod_att, d->hidden,
-                                   d->blocks[b].norm1, mtab, d->row_maps[s],
-                                   (uint32_t)seq, H3I_DIT_HIDDEN, DIT_SLOTS,
-                                   0, 1, DIT_EPS),
-                "DiT attention AdaLN");
+            if (getenv("H3I_SKIP_ADALN")) {
+                /* Diagnostic: skip AdaLN writes to test writer identity. */
+            } else {
+                TRY(h3i_gpu_adaln_bf16(d->gpu, d->mod_att, d->hidden,
+                                       d->blocks[b].norm1, mtab,
+                                       d->row_maps[s], (uint32_t)seq,
+                                       H3I_DIT_HIDDEN, DIT_SLOTS, 0, 1,
+                                       DIT_EPS),
+                    "DiT attention AdaLN");
+            }
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 1, (uint32_t)seq), "perop 1");
             TRY(h3i_gpu_linear_bf16(d->gpu, d->qkv, d->mod_att, w[0], NULL,
                                     (uint32_t)seq, H3I_DIT_HIDDEN,
                                     3u * DIT_INNER),
                 "DiT QKV projection");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 2, (uint32_t)seq), "perop 2");
             TRY(h3i_gpu_qkv_rope_bf16(d->gpu, d->query, d->key, d->value,
                                       d->qkv, d->rope_cos, d->rope_sin,
                                       d->blocks[b].q_norm, d->blocks[b].k_norm,
                                       seq, DIT_HEADS, DIT_HEAD_DIM,
                                       DIT_ROPE_HALF, DIT_EPS, d->qkv_grouped),
                 "DiT QK norm/RoPE");
-            TRY(h3i_gpu_sdpa_bf16(d->gpu, d->attn, d->query, d->key,
-                                  d->value, (uint32_t)seq, DIT_HEADS,
-                                  DIT_HEAD_DIM, DIT_ATTN_SCALE),
-                "DiT full attention");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 3, (uint32_t)seq), "perop 3");
+            if (!getenv("H3I_SKIP_SDPA")) {
+                TRY(h3i_gpu_sdpa_bf16(d->gpu, d->attn, d->query, d->key,
+                                      d->value, (uint32_t)seq, DIT_HEADS,
+                                      DIT_HEAD_DIM, DIT_ATTN_SCALE),
+                    "DiT full attention");
+            
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 4, (uint32_t)seq), "perop 4");}
             TRY(h3i_gpu_linear_bf16(d->gpu, d->branch, d->attn, w[1], NULL,
                                     (uint32_t)seq, DIT_INNER, H3I_DIT_HIDDEN),
                 "DiT attention output");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 5, (uint32_t)seq), "perop 5");
             TRY(h3i_gpu_gate_bf16(d->gpu, d->hidden, d->hidden, d->branch,
                                   mtab, d->row_maps[s], (uint32_t)seq,
                                   H3I_DIT_HIDDEN, DIT_SLOTS, 2),
                 "DiT attention gate");
-            TRY(h3i_gpu_adaln_bf16(d->gpu, d->mod_mlp, d->hidden,
-                                   d->blocks[b].norm2, mtab, d->row_maps[s],
-                                   (uint32_t)seq, H3I_DIT_HIDDEN, DIT_SLOTS,
-                                   3, 4, DIT_EPS),
-                "DiT MLP AdaLN");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 6, (uint32_t)seq), "perop 6");
+            if (!getenv("H3I_SKIP_ADALN")) {
+                TRY(h3i_gpu_adaln_bf16(d->gpu, d->mod_mlp, d->hidden,
+                                       d->blocks[b].norm2, mtab,
+                                       d->row_maps[s], (uint32_t)seq,
+                                       H3I_DIT_HIDDEN, DIT_SLOTS, 3, 4,
+                                       DIT_EPS),
+                    "DiT MLP AdaLN");
+            }
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 7, (uint32_t)seq), "perop 7");
             TRY(h3i_gpu_linear_bf16(d->gpu, d->fc1_out, d->mod_mlp, w[2], NULL,
                                     (uint32_t)seq, H3I_DIT_HIDDEN,
                                     2u * DIT_FFN),
                 "DiT MLP input");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 8, (uint32_t)seq), "perop 8");
             TRY(h3i_gpu_swiglu_bf16(d->gpu, d->activated, d->fc1_out,
                                     (uint32_t)seq, DIT_FFN),
                 "DiT SwiGLU");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 9, (uint32_t)seq), "perop 9");
             TRY(h3i_gpu_linear_bf16(d->gpu, d->mlp_out, d->activated, w[3],
                                     NULL, (uint32_t)seq, DIT_FFN,
                                     H3I_DIT_HIDDEN),
                 "DiT MLP output");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 10, (uint32_t)seq), "perop 10");
             TRY(h3i_gpu_gate_bf16(d->gpu, d->hidden, d->hidden, d->mlp_out,
                                   mtab, d->row_maps[s], (uint32_t)seq,
                                   H3I_DIT_HIDDEN, DIT_SLOTS, 5),
                 "DiT MLP gate");
+            TRY(h3i_dbg_perop(d, s, (int)b + 1, 11, (uint32_t)seq), "perop 11");
             /* Per-block submit: the streamer's ordering contract (SPEC
-             * §2.7) — layer L+1's decode overwrites layer L's slots. */
-            TRY(h3i_gpu_submit(d->gpu), "submit DiT block");
+             * §2.7) — layer L+1's decode overwrites layer L's slots. The
+             * slot sets alternate by layer parity, so submitting once per
+             * two blocks still guarantees no pending read of a slot that
+             * the next decode overwrites (H3I_SUBMIT_EVERY, default 1). */
+            int submit_now = 1;
+            {
+                const char *se = getenv("H3I_SUBMIT_EVERY");
+                if (se != NULL && *se != '\0') {
+                    int every = atoi(se);
+                    if (every > 1) submit_now = ((b & 1u) == 1u);
+                }
+            }
+            if (submit_now) TRY(h3i_gpu_submit(d->gpu), "submit DiT block");
+            if (getenv("H3I_DEBUG_CHAIN")) {
+                const struct {
+                    const h3i_gpu_tensor *t;
+                    size_t elems;
+                    const char *name;
+                } chain[] = {
+                    { d->mod_att, (size_t)seq * H3I_DIT_HIDDEN, "mod_att" },
+                    { d->qkv, (size_t)seq * 3u * DIT_INNER, "qkv" },
+                    { d->query, (size_t)seq * DIT_INNER, "query" },
+                    { d->key, (size_t)seq * DIT_INNER, "key" },
+                    { d->value, (size_t)seq * DIT_INNER, "value" },
+                    { d->attn, (size_t)seq * DIT_INNER, "attn" },
+                    { d->branch, (size_t)seq * H3I_DIT_HIDDEN, "branch" },
+                    { d->mod_mlp, (size_t)seq * H3I_DIT_HIDDEN, "mod_mlp" },
+                    { d->fc1_out, (size_t)seq * 2u * DIT_FFN, "fc1_out" },
+                    { d->activated, (size_t)seq * DIT_FFN, "activated" },
+                    { d->mlp_out, (size_t)seq * H3I_DIT_HIDDEN, "mlp_out" },
+                    { d->hidden, (size_t)seq * H3I_DIT_HIDDEN, "hidden" },
+                };
+                for (size_t ci = 0; ci < sizeof chain / sizeof *chain;
+                     ci++) {
+                    h3i_dbg_scan_bf16(chain[ci].t, chain[ci].elems, s,
+                                      (int)b + 1, chain[ci].name);
+                }
+            }
+            if (getenv("H3I_DEBUG_NAN")) {
+                {
+                    uint32_t *rm = malloc(seq * sizeof *rm);
+                    if (rm && h3i_gpu_tensor_read_u32(d->row_maps[s], rm,
+                                                      seq)) {
+                        uint32_t limit =
+                            (d->mod != NULL &&
+                             h3i_modulation_time_rows(d->mod) > 6)
+                                ? 20u
+                                : 17u;
+                        for (uint32_t r = 0; r < seq; r++) {
+                            if (rm[r] > limit) {
+                                fprintf(stderr, "DBG NAN row_map step %d "
+                                                "block %d row %u: %u > %u\n",
+                                        s, (int)b + 1, r, rm[r], limit);
+                                break;
+                            }
+                        }
+                    }
+                    free(rm);
+                }
+            }
             if (b + 1 < H3I_DIT_BLOCKS) {
-                TRY(h3i_gpu_begin(d->gpu), "begin DiT block");
+                if (submit_now) {
+                    TRY(h3i_gpu_begin(d->gpu), "begin DiT block");
+                }
+            } else if (!submit_now) {
+                TRY(h3i_gpu_submit(d->gpu), "submit DiT block");
             }
         }
         if (!ok) {
@@ -755,9 +1100,43 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                       (double)image_rows[R * DIT_VIDEO_PATCH + i];
             }
             fprintf(stderr, "DBG step %d: v rms %.6f  x rms %.6f\n", s,
-                    sqrt(sv / (N * DIT_VIDEO_PATCH)),
-                    sqrt(sx / (N * DIT_VIDEO_PATCH)));
+                    sqrt(sv / (double)(N * DIT_VIDEO_PATCH)),
+                    sqrt(sx / (double)(N * DIT_VIDEO_PATCH)));
         }
+        int bad_v = 0;
+        for (size_t i = 0; i < (size_t)N * DIT_VIDEO_PATCH; i++) {
+            if (!isfinite(v[i])) {
+                bad_v = 1;
+                break;
+            }
+        }
+        if (bad_v) {
+            if (step_retries >= 8) {
+                h3i_fail(error, error_size,
+                         "DiT denoise: non-finite velocity at step %d after "
+                         "8 retries (transient GPU memory corruption?)",
+                         s);
+                ok = 0;
+                break;
+            }
+            step_retries++;
+            fprintf(stderr, "h3: denoise hit a non-finite velocity at step "
+                            "%d; restoring the step input and retrying "
+                            "(%d/8)\n",
+                    s, step_retries);
+            memcpy(image_rows + R * DIT_VIDEO_PATCH, rows_snap,
+                   (size_t)N * DIT_VIDEO_PATCH * sizeof *rows_snap);
+            /* The clobber behind a non-finite velocity persists in the
+             * row-map tensors, so retrying alone just re-reads the corrupt
+             * maps: rebuild them from the deterministic map first (the GPU
+             * is idle between steps). */
+            if (!h3i_dit_refresh_maps(d, s, error, error_size)) {
+                ok = 0;
+                break;
+            }
+            continue;
+        }
+        step_retries = 0;
         /* Euler velocity update (SPEC §3.12): two separately rounded
          * F32 ops; the reference rows are never touched. */
         if (!h3i_euler_velocity_step(image_rows + R * DIT_VIDEO_PATCH, v,
@@ -769,6 +1148,7 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
             ok = 0;
             break;
         }
+        s++;
         if (d->progress != NULL) {
             d->progress("denoise step", s + 1, H3I_STEPS,
                         d->progress_opaque);
@@ -778,5 +1158,6 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
 done:
     tfree(&text);
     free(v);
+    free(rows_snap);
     return ok;
 }

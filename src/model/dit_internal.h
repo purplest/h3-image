@@ -44,6 +44,8 @@ typedef struct h3i_dit {
     int qkv_grouped;              /* SPEC §3.9: official grouped / GGUF chunked */
     int streamed;
 
+    uint32_t *maps_host;          /* canonical row/final maps for repair */
+    uint32_t *maps_final_host;
     h3i_modulation *mod;          /* owns the GPU modulation tables */
     h3i_heads heads;              /* host F32 [6][96][5376] + bias [6][96] */
     h3i_stream *stream;           /* 50 layers x 4 big matrices */

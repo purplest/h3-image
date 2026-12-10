@@ -618,7 +618,13 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
     h3i_dit_free(dit);
     dit = NULL;
     h3i_source_free(&dit_source);
-    h3i_unpatchify(rows, lh, lw, latent);
+    /* The packed sequence is [text | reference rows | target rows]; the
+     * denoised target lives at reference_rows * H3I_VIDEO_PATCH, so decode
+     * from there — reading rows[0] would decode the (untouched) reference
+     * latents and hand back a copy of the reference image. */
+    h3i_unpatchify(rows + (nrefs > 0 ? layout.reference_rows : 0) *
+                                            H3I_VIDEO_PATCH,
+                   lh, lw, latent);
     free(rows);
     rows = NULL;
     h3i_layout_free(&layout);

@@ -844,8 +844,12 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                                        1, 1),
             "conv_in pad");
         STAGE_DUMP(padb, 20, th + 2, tw + 2, 3);
+        /* The conv consumes the PADDED buffer, so its spatial dims are
+         * th+2 / tw+2; a 3x3 stride-1 conv then yields th x tw. Passing the
+         * unpadded dims made the op compute (th-2)x(tw-2) output and read
+         * the pad buffer with the wrong row stride (the encoder-smear bug). */
         OP(h3i_gpu_conv3d_f32(gpu, tmp, padb, e->conv_in_w, e->conv_in_b, 1,
-                              1, th, tw, 3, 128, 1, 3, 3, 1, 1, 1),
+                              1, th + 2, tw + 2, 3, 128, 1, 3, 3, 1, 1, 1),
             "conv_in");
         h3i_gpu_tensor_free(padb);
         h3i_gpu_tensor_free(x);
@@ -886,7 +890,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                                                0, 1, 1, 1, 1),
                     "conv1 pad");
                 OP(h3i_gpu_conv3d_f32(gpu, c1, padb, rb->c1w, rb->c1b, 1, 1,
-                                      H, W, ci, co, 1, 3, 3, 1, 1, 1),
+                                      H + 2, W + 2, ci, co, 1, 3, 3, 1, 1, 1),
                     "conv1");
                 h3i_gpu_tensor_free(padb);
                 OP(h3i_gpu_vae_encoder_group_norm_silu_f32(gpu, g2, c1,
@@ -903,7 +907,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                                                0, 1, 1, 1, 1),
                     "conv2 pad");
                 OP(h3i_gpu_conv3d_f32(gpu, c2, padb2, rb->c2w, rb->c2b, 1, 1,
-                                      H, W, co, co, 1, 3, 3, 1, 1, 1),
+                                      H + 2, W + 2, co, co, 1, 3, 3, 1, 1, 1),
                     "conv2");
                 h3i_gpu_tensor_free(padb2);
                 if (ci != co) {
@@ -942,9 +946,12 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                 OP(h3i_gpu_vae_encoder_pad_f32(gpu, p, x, 1, 1, H, W,
                                                COUT[l][0], 0, 0, 1, 0, 1),
                     "ds pad");
+                /* ds pad writes (H+1)x(W+1) (official bottom/right pad 1);
+                 * the stride-2 3x3 conv must consume those dims to yield
+                 * H/2 x W/2. */
                 OP(h3i_gpu_conv3d_f32(gpu, d, p, e->ds_w[l], e->ds_b[l], 1,
-                                      1, H, W, COUT[l][0], COUT[l][0], 1, 3,
-                                      3, 1, 2, 2),
+                                      1, H + 1, W + 1, COUT[l][0],
+                                      COUT[l][0], 1, 3, 3, 1, 2, 2),
                     "downsample");
             }
             h3i_gpu_tensor_free(p);
@@ -973,7 +980,8 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                                            1, 1, 1),
                 "conv_out pad");
             OP(h3i_gpu_conv3d_f32(gpu, co, p, e->conv_out_w, e->conv_out_b,
-                                  1, 1, H, W, 1024, 48, 1, 3, 3, 1, 1, 1),
+                                  1, 1, H + 2, W + 2, 1024, 48, 1, 3, 3, 1,
+                                  1, 1),
                 "conv_out");
             qo = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * 48);
             if (qo == NULL) {

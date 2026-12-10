@@ -220,6 +220,18 @@ static int pruned_tables(h3i_modulation *m, const h3i_source *source,
             e[(size_t)r * D + k] = lo[k] + (hi[k] - lo[k]) * fr;
         }
     }
+    if (getenv("H3I_DEBUG_NAN")) {
+        for (uint32_t r = 0; r < m->time_rows; r++) {
+            size_t bad = 0;
+            for (uint64_t k = 0; k < D; k++) {
+                if (!isfinite(e[(size_t)r * D + k])) bad++;
+            }
+            if (bad) {
+                fprintf(stderr, "DBG NAN mod emb row %u (t=%.4f): %zu/%llu\n",
+                        r, times[r], bad, (unsigned long long)D);
+            }
+        }
+    }
     for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
         char name[160];
         snprintf(name, sizeof name, "blocks.%u.adaln_proj.linear.weight", b);
@@ -326,6 +338,10 @@ h3i_modulation *h3i_modulation_build(h3i_gpu *gpu, const h3i_source *source,
     m->gpu = gpu;
     m->pruned = pruned;
     m->time_rows = has_references ? 7 : 6;
+    if (getenv("H3I_DEBUG_NAN")) {
+        fprintf(stderr, "DBG mod path %s time_rows %u\n",
+                pruned ? "pruned" : "time_embedder", m->time_rows);
+    }
     float times[7];
     for (uint32_t r = 0; r < m->time_rows; r++) times[r] = schedule->t[r];
 
@@ -336,6 +352,25 @@ h3i_modulation *h3i_modulation_build(h3i_gpu *gpu, const h3i_source *source,
     h3i_gpu_tensor *act = h3i_time_act(gpu, source, times, m->time_rows,
                                        error, error_size);
     if (!act) goto fail;
+    if (getenv("H3I_DEBUG_NAN")) {
+        size_t n = (size_t)m->time_rows * TIME_DIM;
+        uint16_t *buf = malloc(n * sizeof *buf);
+        if (buf && h3i_gpu_tensor_read_bf16(act, buf, n)) {
+            size_t bad = 0, first = (size_t)-1;
+            for (size_t i = 0; i < n; i++) {
+                if ((buf[i] & 0x7F80u) == 0x7F80u) {
+                    bad++;
+                    if (first == (size_t)-1) first = i;
+                }
+            }
+            if (bad) {
+                fprintf(stderr, "DBG NAN act: %zu/%zu nonfinite first %zu "
+                                "(row %zu col %zu)\n",
+                        bad, n, first, first / TIME_DIM, first % TIME_DIM);
+            }
+        }
+        free(buf);
+    }
     for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
         char weight_name[128], bias_name[128];
         snprintf(weight_name, sizeof weight_name,
@@ -355,6 +390,27 @@ h3i_modulation *h3i_modulation_build(h3i_gpu *gpu, const h3i_source *source,
                              FINAL_OUTPUT, &m->final, error, error_size)) {
         h3i_gpu_tensor_free(act);
         goto fail;
+    }
+    if (getenv("H3I_DEBUG_NAN")) {
+        for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
+            size_t n = (size_t)m->time_rows * BLOCK_OUTPUT;
+            uint16_t *buf = malloc(n * sizeof *buf);
+            if (buf && h3i_gpu_tensor_read_bf16(m->blocks[b], buf, n)) {
+                size_t bad = 0, first = (size_t)-1;
+                for (size_t i = 0; i < n; i++) {
+                    if ((buf[i] & 0x7F80u) == 0x7F80u) {
+                        bad++;
+                        if (first == (size_t)-1) first = i;
+                    }
+                }
+                if (bad) {
+                    fprintf(stderr, "DBG NAN table block %u: %zu/%zu "
+                                    "nonfinite first %zu\n",
+                            b, bad, n, first);
+                }
+            }
+            free(buf);
+        }
     }
     h3i_gpu_tensor_free(act);
     return m;
@@ -411,6 +467,23 @@ int h3i_dit_prepare_maps(const h3i_layout *layout, int steps,
         for (size_t r = 0; r < layout->target_rows; r++) {
             fmap[r] = (uint32_t)s;
         }
+    }
+    if (getenv("H3I_DEBUG_NAN")) {
+        uint32_t max_map = 0;
+        size_t bad_tags = 0;
+        for (size_t s = 0; s < (size_t)steps; s++) {
+            for (size_t row = 0; row < layout->sequence; row++) {
+                uint32_t v = row_maps[s * layout->sequence + row];
+                if (v > max_map) max_map = v;
+            }
+        }
+        for (size_t row = 0; row < layout->sequence; row++) {
+            if (layout->tags[row] > 2u) bad_tags++;
+        }
+        fprintf(stderr, "DBG maps: max %u (limit %u) bad_tags %zu seq %zu "
+                        "refs %zu\n",
+                max_map, (uint32_t)(layout->reference_rows ? 7 : 6) * 3u + 2u,
+                bad_tags, layout->sequence, layout->reference_rows);
     }
     return 1;
 }

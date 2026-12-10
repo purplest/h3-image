@@ -381,10 +381,13 @@ static void test_encode_roundtrip(void) {
                             10.0 * log10(255.0 * 255.0 / (se / (W * H * 3)));
                         printf("info: encode/decode roundtrip PSNR %.2f dB\n",
                                psnr);
-                        /* SPEC A10 targets ~28 dB for this round trip; the
-                         * current encoder reaches ~17 dB on synthetic
-                         * content, so the gate floor is structural only. */
-                        CHECK(psnr > 10.0, "roundtrip PSNR %.2f dB", psnr);
+                        /* SPEC A10 targets ~28 dB for this round trip on
+                         * real content (the reference example round-trips
+                         * at ~29.8 dB); this synthetic sine latent is
+                         * out-of-distribution and lands ~22 dB, so the gate
+                         * floor guards the encoder structure, not the
+                         * content limit. */
+                        CHECK(psnr > 20.0, "roundtrip PSNR %.2f dB", psnr);
                         free(rgb2);
                     }
                 }

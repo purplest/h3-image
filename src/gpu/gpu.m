@@ -856,6 +856,25 @@ int h3i_gpu_tensor_read_bf16(const h3i_gpu_tensor *tensor, uint16_t *values,
     return 1;
 }
 
+int h3i_gpu_tensor_read_u32(const h3i_gpu_tensor *tensor, uint32_t *values,
+                            size_t elements) {
+    if (!tensor || !values || TENSOR(tensor).dtype != H3I_GPU_U32 ||
+        elements > TENSOR(tensor).elements)
+        return 0;
+    memcpy(values, TENSOR(tensor).buffer.contents, elements * sizeof(uint32_t));
+    return 1;
+}
+
+int h3i_gpu_tensor_write_u32(h3i_gpu_tensor *tensor, const uint32_t *values,
+                            size_t elements) {
+    if (!tensor || !values || TENSOR(tensor).dtype != H3I_GPU_U32 ||
+        elements > TENSOR(tensor).elements)
+        return 0;
+    memcpy(TENSOR(tensor).buffer.contents, values,
+           elements * sizeof(uint32_t));
+    return 1;
+}
+
 int h3i_gpu_tensor_write_f32(h3i_gpu_tensor *tensor, const float *values,
                             size_t elements) {
     return h3i_gpu_tensor_write_f32_range(tensor, 0, values, elements);

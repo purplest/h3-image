@@ -79,6 +79,10 @@ int h3i_gpu_tensor_read_f32_range(const h3i_gpu_tensor *tensor,
                                  size_t elements);
 int h3i_gpu_tensor_read_bf16(const h3i_gpu_tensor *tensor, uint16_t *values,
                             size_t elements);
+int h3i_gpu_tensor_read_u32(const h3i_gpu_tensor *tensor, uint32_t *values,
+                           size_t elements);
+int h3i_gpu_tensor_write_u32(h3i_gpu_tensor *tensor, const uint32_t *values,
+                            size_t elements);
 int h3i_gpu_tensor_write_f32(h3i_gpu_tensor *tensor, const float *values,
                             size_t elements);
 int h3i_gpu_tensor_write_f32_range(h3i_gpu_tensor *tensor,
