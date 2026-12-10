@@ -731,6 +731,28 @@ void h3i_vae_encoder_free(h3i_vae_encoder *enc)
     free(e);
 }
 
+#define STAGE_DUMP(tensor, idx, h_, w_, c_)                                   \
+    do {                                                                       \
+        if (getenv("H3I_EP_STAGES")) {                                         \
+            size_t sn_ = (size_t)(h_) * (w_) * (c_);                           \
+            float *sb_ = (float *)malloc(sn_ * 4);                             \
+            h3i_gpu_submit(gpu);                                               \
+            if (sb_ && h3i_gpu_tensor_read_f32(tensor, sb_, sn_)) {            \
+                char sp_[64];                                                  \
+                snprintf(sp_, sizeof sp_, "/tmp/enc_stage_%02d.f32", (int)(idx)); \
+                FILE *sf_ = fopen(sp_, "wb");                                  \
+                if (sf_) {                                                     \
+                    fwrite(sb_, 4, sn_, sf_);                                  \
+                    fclose(sf_);                                               \
+                }                                                              \
+                fprintf(stderr, "DBG STAGE %d H=%u W=%u C=%u\n", (int)(idx),  \
+                        (unsigned)(h_), (unsigned)(w_), (unsigned)(c_));       \
+            }                                                                  \
+            h3i_gpu_begin(gpu);                                                \
+            free(sb_);                                                         \
+        }                                                                      \
+    } while (0)
+
 /* One tile: full encoder chain over a [th,tw] pixel crop. */
 static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                     uint32_t sx, uint32_t sy, uint32_t tw, uint32_t th,
@@ -764,6 +786,13 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                      mean[c]) /
                     std[c];
             }
+        }
+    }
+    if (getenv("H3I_EP_DUMPIN")) {
+        FILE *inf = fopen("/tmp/enc_input.f32", "wb");
+        if (inf) {
+            fwrite(norm, 4, nin, inf);
+            fclose(inf);
         }
     }
     h3i_gpu_tensor *x = h3i_gpu_tensor_from_f32(gpu, norm, nin);
@@ -814,6 +843,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
         OP(h3i_gpu_vae_encoder_pad_f32(gpu, padb, x, 1, 1, th, tw, 3, 0, 1, 1,
                                        1, 1),
             "conv_in pad");
+        STAGE_DUMP(padb, 20, th + 2, tw + 2, 3);
         OP(h3i_gpu_conv3d_f32(gpu, tmp, padb, e->conv_in_w, e->conv_in_b, 1,
                               1, th, tw, 3, 128, 1, 3, 3, 1, 1, 1),
             "conv_in");
@@ -821,6 +851,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
         h3i_gpu_tensor_free(x);
         x = tmp;
         tmp = NULL;
+        STAGE_DUMP(x, 0, th, tw, 128);
     }
     for (int l = 0; ok && l < 6; l++) {
         for (int b = 0; b < 2; b++) {
@@ -896,6 +927,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
             h3i_gpu_tensor_free(skip);
             h3i_gpu_tensor_free(x);
             x = sum;
+            STAGE_DUMP(x, l * 2 + b + 1, H, W, co);
         }
         if (l < 4 && ok) {
             h3i_gpu_tensor *p = h3i_gpu_tensor_new_f32(
@@ -918,6 +950,7 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
             h3i_gpu_tensor_free(p);
             h3i_gpu_tensor_free(x);
             x = d;
+            STAGE_DUMP(x, 13 + l, H / 2, W / 2, COUT[l][0]);
             H /= 2;
             W /= 2;
         }
@@ -949,6 +982,9 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
             OP(h3i_gpu_conv3d_f32(gpu, qo, co, e->quant_w, e->quant_b, 1, 1,
                                   H, W, 48, 48, 1, 1, 1, 1, 1, 1),
                 "quant");
+            STAGE_DUMP(g, 17, H, W, 1024);
+            STAGE_DUMP(co, 18, H, W, 48);
+            STAGE_DUMP(qo, 19, H, W, 48);
             OP(h3i_gpu_submit(gpu), "submit tile");
             float *raw = (float *)malloc((size_t)48 * H * W * 4);
             if (raw == NULL) {
