@@ -129,11 +129,6 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
         h3i_fail(error, error_size, "invalid generation request");
         return 0;
     }
-    if (request->reference_count > 0) {
-        h3i_fail(error, error_size,
-                 "editing is not implemented yet (vision path pending)");
-        return 0;
-    }
     memset(result, 0, sizeof *result);
     result->neural_engine =
         getenv("H3I_ANE") != NULL && getenv("H3I_ANE")[0] != '\0';

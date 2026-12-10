@@ -185,7 +185,7 @@ void h3i_vision_out_free(h3i_vision_out *out)
 }
 
 static void bilinear_pos(const h3i_vision *v, uint32_t row, uint32_t col,
-                         uint32_t grid_h, uint32_t grid_w, float *out)
+                         uint32_t grid_h, uint32_t grid_w, uint16_t *out)
 {
     double hv = (double)row * 47.0 / (double)(grid_h - 1);
     double wv = (double)col * 47.0 / (double)(grid_w - 1);
@@ -243,10 +243,8 @@ int h3i_vision_encode(const h3i_vision *v, const uint8_t *rgb, uint32_t w,
             for (uint32_t ih = 0; ih < 2; ih++) {
                 for (uint32_t iw = 0; iw < 2; iw++) {
                     uint16_t *row = patches + pr * 1536;
-                    float *prow = (float *)pos + (size_t)pr * 1152;
                     bilinear_pos(v, 2 * bh + ih, 2 * bw + iw, grid_h, grid_w,
-                                 prow);
-                    memcpy(pos + pr * 1152, prow, 1152 * 2);
+                                 pos + (size_t)pr * 1152);
                     for (uint32_t py = 0; py < 16; py++) {
                         for (uint32_t px = 0; px < 16; px++) {
                             uint32_t y = (2 * bh + ih) * 16 + py;
