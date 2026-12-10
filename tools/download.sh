@@ -179,8 +179,8 @@ for stage in "$@"; do
             need_free "$MODEL_DIR" 53
             official_get "$MODEL_DIR" \
                 'text_encoder/*.json' \
-                "text_encoder/model-0000{1,2,3,4,5,6,7,8,9}-of-00014.safetensors" \
-                "text_encoder/model-0001{0,1}-of-00014.safetensors" \
+                text_encoder/model-0000{1,2,3,4,5,6,7,8,9}-of-00014.safetensors \
+                text_encoder/model-0001{0,1}-of-00014.safetensors \
                 || { echo "download.sh: stage '$stage' failed" >&2; exit 1; }
             ;;
         official-edit)

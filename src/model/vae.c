@@ -742,7 +742,6 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
     do {                                                                       \
         if (ok && !(call)) {                                                   \
             ok = 0;                                                            \
-            fprintf(stderr, "DBG ENCTILE fail %s: %s\n", (label), h3i_gpu_error(gpu));                \
             if (error != NULL && error_size != 0 && error[0] == '\0') {        \
                 h3i_fail(error, error_size, "vae encoder %s: %s", (label),     \
                          h3i_gpu_error(gpu));                                  \
