@@ -311,8 +311,12 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
         size_t cap = prompt_count + nrefs * 4096 + 64;
         ids = (uint32_t *)malloc(cap * sizeof *ids);
         tags = (uint8_t *)malloc(cap);
-        positions = (uint32_t *)malloc(3 * cap * sizeof *positions);
-        if (ids == NULL || tags == NULL || positions == NULL) {
+        uint32_t *pt = (uint32_t *)malloc(cap * sizeof *pt);
+        uint32_t *ph = (uint32_t *)malloc(cap * sizeof *ph);
+        uint32_t *pw = (uint32_t *)malloc(cap * sizeof *pw);
+        positions = NULL;
+        if (ids == NULL || tags == NULL || pt == NULL || ph == NULL ||
+            pw == NULL) {
             h3i_fail(error, error_size, "out of memory building presentation");
             goto done;
         }
@@ -332,9 +336,9 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             for (size_t k = 0; k < pc; k++) {
                 ids[n + k] = pids[k];
                 tags[n + k] = 1;
-                positions[cursor + k] = next;
-                positions[cursor + cap + k] = next;
-                positions[cursor + 2 * cap + k] = next;
+                pt[cursor + k] = next;
+                ph[cursor + k] = next;
+                pw[cursor + k] = next;
                 next++;
             }
             h3i_tokenizer_ids_free(pids);
@@ -342,7 +346,11 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             cursor += pc;
             ids[n] = 151652; /* <|vision_start|> */
             tags[n] = 0;
-            spans[r].start = n + 1;
+            pt[n] = next;
+            ph[n] = next;
+            pw[n] = next;
+            next++;
+            spans[r].start = n;
             n++;
             cursor++;
             uint32_t base = next;
@@ -353,24 +361,26 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
                 tags[n + k] = 0;
                 n++;
             }
+            cursor = n;
             /* mRoPE span positions: (base, base+r, base+c) in merge order. */
             uint32_t gh = vis_h[r] / 16, gw = vis_w[r] / 16;
             uint32_t mr = gh / 2, mc = gw / 2;
             for (uint32_t rr = 0; rr < mr; rr++) {
                 for (uint32_t cc = 0; cc < mc; cc++) {
                     uint32_t k = rr * mc + cc;
-                    positions[cursor + k] = base;
-                    positions[cursor + cap + k] = base + rr;
-                    positions[cursor + 2 * cap + k] = base + cc;
+                    pt[cursor + k] = base;
+                    ph[cursor + k] = base + rr;
+                    pw[cursor + k] = base + cc;
                 }
             }
+            cursor += span_m[r];
             next = base + (mr > mc ? mr : mc);
             cursor += span_m[r];
             ids[n] = 151653; /* <|vision_end|> */
             tags[n] = 0;
-            positions[cursor] = next;
-            positions[cursor + cap] = next;
-            positions[cursor + 2 * cap] = next;
+            pt[n] = next;
+            ph[n] = next;
+            pw[n] = next;
             next++;
             n++;
             cursor++;
@@ -378,13 +388,27 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
         for (size_t k = 0; k < prompt_count; k++) {
             ids[n + k] = prompt_ids[k];
             tags[n + k] = 1;
-            positions[cursor + k] = next;
-            positions[cursor + cap + k] = next;
-            positions[cursor + 2 * cap + k] = next;
+            pt[n + k] = next;
+            ph[n + k] = next;
+            pw[n + k] = next;
             next++;
         }
         n += prompt_count;
         count = n;
+        positions = (uint32_t *)malloc(3 * count * sizeof *positions);
+        if (positions == NULL) {
+            h3i_fail(error, error_size, "out of memory");
+            goto done;
+        }
+        for (size_t i = 0; i < count; i++) {
+            positions[i] = pt[i];
+            positions[count + i] = ph[i];
+            positions[2 * count + i] = pw[i];
+        }
+        free(pt);
+        free(ph);
+        free(pw);
+        pt = ph = pw = NULL;
         h3i_tokenizer_ids_free(prompt_ids);
         prompt_ids = NULL;
     }
@@ -465,8 +489,18 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
                             error_size)) {
             goto done;
         }
+        if (!h3i_gpu_begin(request->gpu)) {
+            h3i_fail(error, error_size, "begin encoder: %s",
+                     h3i_gpu_error(request->gpu));
+            goto done;
+        }
         if (!h3i_vae_encoder_load(request->gpu, &enc_source, &encoder, error,
                                   error_size)) {
+            goto done;
+        }
+        if (!h3i_gpu_submit(request->gpu)) {
+            h3i_fail(error, error_size, "submit encoder: %s",
+                     h3i_gpu_error(request->gpu));
             goto done;
         }
         h3i_vae_config_load(request->paths->vae_config, ref_mean, ref_std,
