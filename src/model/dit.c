@@ -265,6 +265,7 @@ static void dit_release(h3i_dit *d)
     tfree(&d->patch_w);
     tfree(&d->patch_b);
     tfree(&d->final_norm);
+    tfree(&d->refiner_norm);
     tfree(&d->hidden);
     tfree(&d->mod_att);
     tfree(&d->mod_mlp);
@@ -511,8 +512,12 @@ h3i_dit *h3i_dit_load(h3i_gpu *gpu, const h3i_source *source,
                           H3I_DIT_HIDDEN, error, error_size);
     d->final_norm = load_res(d, "final_layer.norm.weight", H3I_TYPE_BF16,
                              H3I_DIT_HIDDEN, error, error_size);
+    d->refiner_norm = load_res(d, "token_refiner.final_norm.weight",
+                               H3I_TYPE_BF16, H3I_DIT_HIDDEN, error,
+                               error_size);
     if (d->condition_w == NULL || d->condition_b == NULL ||
-        d->patch_w == NULL || d->patch_b == NULL || d->final_norm == NULL) {
+        d->patch_w == NULL || d->patch_b == NULL || d->final_norm == NULL ||
+        d->refiner_norm == NULL) {
         goto fail;
     }
     if (!h3i_gpu_submit(gpu)) {
@@ -632,7 +637,7 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
     if (ok) {
         TRY(h3i_gpu_begin(d->gpu), "begin refiner final norm");
         TRY(h3i_gpu_rms_norm_bf16(d->gpu, d->refined, d->refined,
-                                  d->final_norm, (uint32_t)T, H3I_DIT_HIDDEN,
+                                  d->refiner_norm, (uint32_t)T, H3I_DIT_HIDDEN,
                                   DIT_EPS),
             "refiner final norm");
         TRY(h3i_gpu_submit(d->gpu), "submit refiner final norm");

@@ -68,6 +68,7 @@ typedef struct h3i_dit {
     h3i_gpu_tensor *activated;    /* [sequence][14336] BF16 */
     h3i_gpu_tensor *img;          /* [ref+target rows][96] F32 */
     h3i_gpu_tensor *refined;      /* [text_rows][5376] BF16 */
+    h3i_gpu_tensor *refiner_norm;   /* token_refiner.final_norm.weight */
     h3i_gpu_tensor *final_out;    /* [target_rows][5376] BF16 */
     h3i_gpu_tensor *final_f32;    /* [target_rows][5376] F32 */
     h3i_gpu_tensor *v_out;        /* [target_rows][96] F32 */
