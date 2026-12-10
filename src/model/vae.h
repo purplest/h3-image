@@ -13,6 +13,18 @@
 #define H3I_VAE_RATIO 16
 
 typedef struct h3i_vae_decoder h3i_vae_decoder;
+typedef struct h3i_vae_encoder h3i_vae_encoder;
+
+/* VAE encoder (SPEC §4.7): causal 3D CNN reduced to one frame; tiled with
+ * the §4.5 plan and stitched in latent cells. moments: [48][h/16][w/16]
+ * F32 (0..23 mean, 24..47 logvar); w, h multiples of 16, ≥ 32. */
+int h3i_vae_encoder_load(h3i_gpu *gpu, const h3i_source *source,
+                         h3i_vae_encoder **out, char *error,
+                         size_t error_size);
+void h3i_vae_encoder_free(h3i_vae_encoder *enc);
+int h3i_vae_encoder_encode(h3i_vae_encoder *enc, const uint8_t *rgb,
+                           uint32_t w, uint32_t h, float *moments,
+                           char *error, size_t error_size);
 
 /* latents_mean/latents_std: built-in defaults (SPEC §4.5); when config_path
  * is non-NULL and the file exists, its "latents_mean"/"latents_std" arrays

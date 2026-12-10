@@ -540,3 +540,543 @@ fail:
 }
 
 #undef OP
+
+/* ---- VAE encoder (SPEC §4.7): causal 3D CNN reduced to the last temporal
+ * tap, channels-last F32, tiled with the §4.5 plan and latent-space
+ * stitching. ---- */
+
+typedef struct {
+    h3i_gpu_tensor *gn1w, *gn1b, *c1w, *c1b, *gn2w, *gn2b, *c2w, *c2b,
+        *skw, *skb;
+} enc_resblock;
+
+typedef struct {
+    h3i_gpu *gpu;
+    h3i_gpu_tensor *conv_in_w, *conv_in_b;
+    enc_resblock rb[6][2];
+    h3i_gpu_tensor *ds_w[4], *ds_b[4];
+    h3i_gpu_tensor *norm_out_w, *norm_out_b, *conv_out_w, *conv_out_b,
+        *quant_w, *quant_b;
+    int loaded;
+} h3i_vae_encoder_impl;
+
+int h3i_vae_encoder_load(h3i_gpu *gpu, const h3i_source *source,
+                         h3i_vae_encoder **out, char *error,
+                         size_t error_size)
+{
+    h3i_vae_encoder_impl *e =
+        (h3i_vae_encoder_impl *)calloc(1, sizeof *e);
+    if (e == NULL) {
+        h3i_fail(error, error_size, "out of memory");
+        return 0;
+    }
+    e->gpu = gpu;
+    int ok = 1;
+    char name[160];
+    /* k3 convs keep only the last temporal tap (single frame). */
+#define LOAD_K3(field, nm, o, i)                                               \
+    do {                                                                       \
+        snprintf(name, sizeof name, "%s", (nm));                               \
+        float *raw =                                                            \
+            h3i_source_read_f32(source, name, (uint64_t)(o) * (i) * 27, error,  \
+                                error_size);                                    \
+        if (raw == NULL) {                                                     \
+            ok = 0;                                                            \
+            break;                                                             \
+        }                                                                      \
+        float *sl = (float *)malloc((size_t)(o) * (i) * 9 * 4);                 \
+        if (sl == NULL) {                                                      \
+            free(raw);                                                         \
+            ok = 0;                                                            \
+            break;                                                             \
+        }                                                                      \
+        for (uint64_t oo = 0; oo < (uint64_t)(o); oo++) {                      \
+            for (uint64_t ii = 0; ii < (uint64_t)(i); ii++) {                  \
+                for (int kh = 0; kh < 3; kh++) {                               \
+                    for (int kw = 0; kw < 3; kw++) {                           \
+                        sl[(oo * (i) + ii) * 9 + kh * 3 + kw] =                \
+                            raw[((oo * (i) + ii) * 3 + 2) * 9 + kh * 3 + kw];  \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        free(raw);                                                             \
+        e->field = h3i_gpu_tensor_from_f32(gpu, sl, (size_t)(o) * (i) * 9);    \
+        free(sl);                                                              \
+        if (e->field == NULL) {                                                \
+            ok = 0;                                                            \
+        }                                                                      \
+    } while (0)
+#define LOAD_1X1(field, nm, o, i)                                              \
+    do {                                                                       \
+        snprintf(name, sizeof name, "%s", (nm));                               \
+        e->field = h3i_source_load(source, gpu, name, H3I_TYPE_F32,            \
+                                   (uint64_t)(o) * (i), error, error_size);    \
+        if (e->field == NULL) {                                                \
+            ok = 0;                                                            \
+        }                                                                      \
+    } while (0)
+#define LOAD_1D(field, nm, n)                                                  \
+    do {                                                                       \
+        snprintf(name, sizeof name, "%s", (nm));                               \
+        e->field = h3i_source_load(source, gpu, name, H3I_TYPE_F32, (n),       \
+                                   error, error_size);                         \
+        if (e->field == NULL) {                                                \
+            ok = 0;                                                            \
+        }                                                                      \
+    } while (0)
+    LOAD_K3(conv_in_w, "encoder.conv_in.weight", 128, 3);
+    LOAD_1D(conv_in_b, "encoder.conv_in.bias", 128);
+    static const int CIN[6] = {128, 128, 256, 256, 512, 512};
+    static const int COUT[6][2] = {{128, 128}, {256, 256}, {256, 256},
+                                    {512, 512}, {512, 512}, {1024, 1024}};
+    for (int l = 0; ok && l < 6; l++) {
+        for (int b = 0; b < 2; b++) {
+            int ci = b == 0 ? CIN[l] : COUT[l][0];
+            int co = COUT[l][b];
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.norm1.weight",
+                     l, b);
+            LOAD_1D(rb[l][b].gn1w, name, ci);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.norm1.bias",
+                     l, b);
+            LOAD_1D(rb[l][b].gn1b, name, ci);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.conv1.weight",
+                     l, b);
+            LOAD_K3(rb[l][b].c1w, name, co, ci);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.conv1.bias",
+                     l, b);
+            LOAD_1D(rb[l][b].c1b, name, co);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.norm2.weight",
+                     l, b);
+            LOAD_1D(rb[l][b].gn2w, name, co);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.norm2.bias",
+                     l, b);
+            LOAD_1D(rb[l][b].gn2b, name, co);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.conv2.weight",
+                     l, b);
+            LOAD_K3(rb[l][b].c2w, name, co, co);
+            snprintf(name, sizeof name, "encoder.down.%d.block.%d.conv2.bias",
+                     l, b);
+            LOAD_1D(rb[l][b].c2b, name, co);
+            if (ci != co) {
+                snprintf(name, sizeof name,
+                         "encoder.down.%d.block.%d.nin_shortcut.weight", l, b);
+                LOAD_1X1(rb[l][b].skw, name, co, ci);
+                snprintf(name, sizeof name,
+                         "encoder.down.%d.block.%d.nin_shortcut.bias", l, b);
+                LOAD_1D(rb[l][b].skb, name, co);
+            }
+        }
+        if (l < 4) {
+            snprintf(name, sizeof name,
+                     "encoder.down.%d.downsample.conv.weight", l);
+            LOAD_K3(ds_w[l], name, COUT[l][0], CIN[l + 1] == COUT[l][0]
+                                                 ? COUT[l][0]
+                                                 : COUT[l][0]);
+            snprintf(name, sizeof name,
+                     "encoder.down.%d.downsample.conv.bias", l);
+            LOAD_1D(ds_b[l], name, COUT[l][0]);
+        }
+    }
+    LOAD_1D(norm_out_w, "encoder.norm_out.weight", 1024);
+    LOAD_1D(norm_out_b, "encoder.norm_out.bias", 1024);
+    LOAD_K3(conv_out_w, "encoder.conv_out.weight", 48, 1024);
+    LOAD_1D(conv_out_b, "encoder.conv_out.bias", 48);
+    LOAD_1X1(quant_w, "quant_conv.weight", 48, 48);
+    LOAD_1D(quant_b, "quant_conv.bias", 48);
+#undef LOAD_K3
+#undef LOAD_1X1
+#undef LOAD_1D
+    if (!ok) {
+        h3i_vae_encoder_free((h3i_vae_encoder *)e);
+        return 0;
+    }
+    e->loaded = 1;
+    *out = (h3i_vae_encoder *)e;
+    return 1;
+}
+
+void h3i_vae_encoder_free(h3i_vae_encoder *enc)
+{
+    if (enc == NULL) {
+        return;
+    }
+    h3i_vae_encoder_impl *e = (h3i_vae_encoder_impl *)enc;
+    h3i_gpu_tensor_free(e->conv_in_w);
+    h3i_gpu_tensor_free(e->conv_in_b);
+    for (int l = 0; l < 6; l++) {
+        for (int b = 0; b < 2; b++) {
+            h3i_gpu_tensor_free(e->rb[l][b].gn1w);
+            h3i_gpu_tensor_free(e->rb[l][b].gn1b);
+            h3i_gpu_tensor_free(e->rb[l][b].c1w);
+            h3i_gpu_tensor_free(e->rb[l][b].c1b);
+            h3i_gpu_tensor_free(e->rb[l][b].gn2w);
+            h3i_gpu_tensor_free(e->rb[l][b].gn2b);
+            h3i_gpu_tensor_free(e->rb[l][b].c2w);
+            h3i_gpu_tensor_free(e->rb[l][b].c2b);
+            h3i_gpu_tensor_free(e->rb[l][b].skw);
+            h3i_gpu_tensor_free(e->rb[l][b].skb);
+        }
+    }
+    for (int l = 0; l < 4; l++) {
+        h3i_gpu_tensor_free(e->ds_w[l]);
+        h3i_gpu_tensor_free(e->ds_b[l]);
+    }
+    h3i_gpu_tensor_free(e->norm_out_w);
+    h3i_gpu_tensor_free(e->norm_out_b);
+    h3i_gpu_tensor_free(e->conv_out_w);
+    h3i_gpu_tensor_free(e->conv_out_b);
+    h3i_gpu_tensor_free(e->quant_w);
+    h3i_gpu_tensor_free(e->quant_b);
+    free(e);
+}
+
+/* One tile: full encoder chain over a [th,tw] pixel crop. */
+static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
+                    uint32_t sx, uint32_t sy, uint32_t tw, uint32_t th,
+                    float *mom, char *error, size_t error_size)
+{
+    h3i_gpu *gpu = e->gpu;
+    int ok = 1;
+#define OP(call, label)                                                        \
+    do {                                                                       \
+        if (ok && !(call)) {                                                   \
+            ok = 0;                                                            \
+            fprintf(stderr, "DBG ENCTILE fail %s: %s\n", (label), h3i_gpu_error(gpu));                \
+            if (error != NULL && error_size != 0 && error[0] == '\0') {        \
+                h3i_fail(error, error_size, "vae encoder %s: %s", (label),     \
+                         h3i_gpu_error(gpu));                                  \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+    static const float mean[3] = {0.485f, 0.456f, 0.406f};
+    static const float std[3] = {0.229f, 0.224f, 0.225f};
+    size_t nin = (size_t)th * tw * 3;
+    float *norm = (float *)malloc(nin * 4);
+    if (norm == NULL) {
+        h3i_fail(error, error_size, "out of memory");
+        return 0;
+    }
+    for (uint32_t y = 0; y < th; y++) {
+        for (uint32_t x = 0; x < tw; x++) {
+            for (int c = 0; c < 3; c++) {
+                norm[(y * tw + x) * 3 + c] =
+                    ((float)rgb[((sy + y) * w + (sx + x)) * 3 + c] / 255.0f -
+                     mean[c]) /
+                    std[c];
+            }
+        }
+    }
+    h3i_gpu_tensor *x = h3i_gpu_tensor_from_f32(gpu, norm, nin);
+    free(norm);
+    static const int CIN[6] = {128, 128, 256, 256, 512, 512};
+    static const int COUT[6][2] = {{128, 128}, {256, 256}, {256, 256},
+                                   {512, 512}, {512, 512}, {1024, 1024}};
+    uint32_t H = th, W = tw;
+    h3i_gpu_tensor *tmp = NULL, *ones = NULL, *qo = NULL;
+    if (x == NULL) {
+        ok = 0;
+    }
+    OP(h3i_gpu_begin(gpu), "begin");
+    /* conv_in: reflect pad 1 spatially, k3 (last tap). */
+    if (ok) {
+        tmp = h3i_gpu_tensor_new_f32(gpu, (size_t)th * tw * 128);
+        /* ones tensor for the residual add. */
+        if (ok) {
+            ones = NULL;
+            float *o1 = (float *)malloc((size_t)th * tw * 128 * 4);
+            if (o1 == NULL) {
+                ok = 0;
+            } else {
+                memset(o1, 0, (size_t)th * tw * 128 * 4);
+                for (size_t i = 0; i < (size_t)th * tw * 128; i++) {
+                    o1[i] = 1.0f;
+                }
+                h3i_gpu_tensor *ot = h3i_gpu_tensor_from_f32(gpu, o1,
+                                                             (size_t)th * tw *
+                                                                 128);
+                free(o1);
+                if (ot == NULL) {
+                    ok = 0;
+                } else {
+                    h3i_gpu_tensor_free(ones);
+                    ones = ot;
+                }
+            }
+        }
+        OP(tmp != NULL && ones != NULL, "alloc");
+    }
+    if (ok) {
+        h3i_gpu_tensor *padb = h3i_gpu_tensor_new_f32(
+            gpu, (size_t)(th + 2) * (tw + 2) * 3);
+        if (padb == NULL) {
+            ok = 0;
+        }
+        OP(h3i_gpu_vae_encoder_pad_f32(gpu, padb, x, 1, 1, th, tw, 3, 0, 1, 1,
+                                       1, 1),
+            "conv_in pad");
+        OP(h3i_gpu_conv3d_f32(gpu, tmp, padb, e->conv_in_w, e->conv_in_b, 1,
+                              1, th, tw, 3, 128, 1, 3, 3, 1, 1, 1),
+            "conv_in");
+        h3i_gpu_tensor_free(padb);
+        h3i_gpu_tensor_free(x);
+        x = tmp;
+        tmp = NULL;
+    }
+    for (int l = 0; ok && l < 6; l++) {
+        for (int b = 0; b < 2; b++) {
+            int ci = b == 0 ? CIN[l] : COUT[l][0];
+            int co = COUT[l][b];
+            enc_resblock *rb = &e->rb[l][b];
+            h3i_gpu_tensor *g1 = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * ci);
+            h3i_gpu_tensor *c1 = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * co);
+            h3i_gpu_tensor *g2 = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * co);
+            h3i_gpu_tensor *c2 = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * co);
+            h3i_gpu_tensor *skip = NULL;
+            if (ci != co) {
+                skip = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * co);
+            }
+            h3i_gpu_tensor *sum = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * co);
+            if (g1 == NULL || c1 == NULL || g2 == NULL || c2 == NULL ||
+                sum == NULL || (ci != co && skip == NULL)) {
+                ok = 0;
+            }
+            if (ok) {
+                OP(h3i_gpu_vae_encoder_group_norm_silu_f32(gpu, g1, x,
+                                                           rb->gn1w, rb->gn1b,
+                                                           1, 1, H, W, ci, 32,
+                                                           1e-6f),
+                    "gn1");
+                h3i_gpu_tensor *padb = h3i_gpu_tensor_new_f32(
+                    gpu, (size_t)(H + 2) * (W + 2) * ci);
+                if (padb == NULL) {
+                    ok = 0;
+                }
+                OP(h3i_gpu_vae_encoder_pad_f32(gpu, padb, g1, 1, 1, H, W, ci,
+                                               0, 1, 1, 1, 1),
+                    "conv1 pad");
+                OP(h3i_gpu_conv3d_f32(gpu, c1, padb, rb->c1w, rb->c1b, 1, 1,
+                                      H, W, ci, co, 1, 3, 3, 1, 1, 1),
+                    "conv1");
+                h3i_gpu_tensor_free(padb);
+                OP(h3i_gpu_vae_encoder_group_norm_silu_f32(gpu, g2, c1,
+                                                           rb->gn2w, rb->gn2b,
+                                                           1, 1, H, W, co, 32,
+                                                           1e-6f),
+                    "gn2");
+                h3i_gpu_tensor *padb2 = h3i_gpu_tensor_new_f32(
+                    gpu, (size_t)(H + 2) * (W + 2) * co);
+                if (padb2 == NULL) {
+                    ok = 0;
+                }
+                OP(h3i_gpu_vae_encoder_pad_f32(gpu, padb2, g2, 1, 1, H, W, co,
+                                               0, 1, 1, 1, 1),
+                    "conv2 pad");
+                OP(h3i_gpu_conv3d_f32(gpu, c2, padb2, rb->c2w, rb->c2b, 1, 1,
+                                      H, W, co, co, 1, 3, 3, 1, 1, 1),
+                    "conv2");
+                h3i_gpu_tensor_free(padb2);
+                if (ci != co) {
+                    OP(h3i_gpu_conv3d_f32(gpu, skip, x, rb->skw, rb->skb, 1,
+                                          1, H, W, ci, co, 1, 1, 1, 1, 1,
+                                          1),
+                        "shortcut");
+                    OP(h3i_gpu_scale_add_f32(gpu, sum, skip, c2, ones,
+                                             (uint32_t)((size_t)H * W), co),
+                        "residual add");
+                } else {
+                    OP(h3i_gpu_scale_add_f32(gpu, sum, x, c2, ones,
+                                             (uint32_t)((size_t)H * W), co),
+                        "residual add");
+                }
+            }
+            h3i_gpu_tensor_free(g1);
+            h3i_gpu_tensor_free(g2);
+            h3i_gpu_tensor_free(c1);
+            h3i_gpu_tensor_free(c2);
+            h3i_gpu_tensor_free(skip);
+            h3i_gpu_tensor_free(x);
+            x = sum;
+        }
+        if (l < 4 && ok) {
+            h3i_gpu_tensor *p = h3i_gpu_tensor_new_f32(
+                gpu, (size_t)(H + 2) * (W + 2) * COUT[l][0]);
+            h3i_gpu_tensor *d =
+                h3i_gpu_tensor_new_f32(gpu,
+                                       (size_t)(H / 2) * (W / 2) * COUT[l][0]);
+            if (p == NULL || d == NULL) {
+                ok = 0;
+            }
+            if (ok) {
+                OP(h3i_gpu_vae_encoder_pad_f32(gpu, p, x, 1, 1, H, W,
+                                               COUT[l][0], 0, 0, 1, 0, 1),
+                    "ds pad");
+                OP(h3i_gpu_conv3d_f32(gpu, d, p, e->ds_w[l], e->ds_b[l], 1,
+                                      1, H, W, COUT[l][0], COUT[l][0], 1, 3,
+                                      3, 1, 2, 2),
+                    "downsample");
+            }
+            h3i_gpu_tensor_free(p);
+            h3i_gpu_tensor_free(x);
+            x = d;
+            H /= 2;
+            W /= 2;
+        }
+    }
+    if (ok) {
+        h3i_gpu_tensor *g = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * 1024);
+        h3i_gpu_tensor *co = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * 48);
+        h3i_gpu_tensor *p =
+            h3i_gpu_tensor_new_f32(gpu, (size_t)(H + 2) * (W + 2) * 1024);
+        if (g == NULL || co == NULL || p == NULL) {
+            ok = 0;
+        }
+        if (ok) {
+            OP(h3i_gpu_vae_encoder_group_norm_silu_f32(gpu, g, x,
+                                                       e->norm_out_w,
+                                                       e->norm_out_b, 1, 1, H,
+                                                       W, 1024, 32, 1e-6f),
+                "norm_out");
+            OP(h3i_gpu_vae_encoder_pad_f32(gpu, p, g, 1, 1, H, W, 1024, 0, 1,
+                                           1, 1, 1),
+                "conv_out pad");
+            OP(h3i_gpu_conv3d_f32(gpu, co, p, e->conv_out_w, e->conv_out_b,
+                                  1, 1, H, W, 1024, 48, 1, 3, 3, 1, 1, 1),
+                "conv_out");
+            qo = h3i_gpu_tensor_new_f32(gpu, (size_t)H * W * 48);
+            if (qo == NULL) {
+                ok = 0;
+            }
+            OP(h3i_gpu_conv3d_f32(gpu, qo, co, e->quant_w, e->quant_b, 1, 1,
+                                  H, W, 48, 48, 1, 1, 1, 1, 1, 1),
+                "quant");
+            OP(h3i_gpu_submit(gpu), "submit tile");
+            float *raw = (float *)malloc((size_t)48 * H * W * 4);
+            if (raw == NULL) {
+                ok = 0;
+            } else {
+                ok = h3i_gpu_tensor_read_f32(qo, raw, (size_t)48 * H * W);
+                if (ok) {
+                    /* channels-last [H][W][48] → [48][H][W] */
+                    for (int c = 0; c < 48; c++) {
+                        for (uint32_t y = 0; y < H; y++) {
+                            for (uint32_t xx = 0; xx < W; xx++) {
+                                mom[c * H * W + y * W + xx] =
+                                    raw[(y * W + xx) * 48 + c];
+                            }
+                        }
+                    }
+                }
+                free(raw);
+            }
+        }
+        h3i_gpu_tensor_free(g);
+        h3i_gpu_tensor_free(co);
+        h3i_gpu_tensor_free(p);
+    }
+    h3i_gpu_tensor_free(x);
+    h3i_gpu_tensor_free(tmp);
+    h3i_gpu_tensor_free(ones);
+    h3i_gpu_tensor_free(qo);
+#undef OP
+    return ok;
+}
+
+int h3i_vae_encoder_encode(h3i_vae_encoder *enc, const uint8_t *rgb,
+                           uint32_t w, uint32_t h, float *moments,
+                           char *error, size_t error_size)
+{
+    h3i_vae_encoder_impl *e = (h3i_vae_encoder_impl *)enc;
+    if (e == NULL || !e->loaded) {
+        h3i_fail(error, error_size, "vae encoder not loaded");
+        return 0;
+    }
+    if (w % 16 != 0 || h % 16 != 0 || w < 32 || h < 32) {
+        h3i_fail(error, error_size, "encoder size %ux%u not supported", w, h);
+        return 0;
+    }
+    h3i_tile_axis plan_y, plan_x;
+    if (!h3i_tile_axis_plan((int)h, 256, 64, &plan_y) ||
+        !h3i_tile_axis_plan((int)w, 256, 64, &plan_x)) {
+        h3i_fail(error, error_size, "encoder tile plan failed");
+        return 0;
+    }
+    uint32_t LH = h / 16, LW = w / 16;
+    /* row-major tiles; keep raw previous-row moments for stitching. */
+    float **prev_row = calloc(plan_x.count, sizeof(float *));
+    float **cur_row = calloc(plan_x.count, sizeof(float *));
+    if (prev_row == NULL || cur_row == NULL) {
+        free(prev_row);
+        free(cur_row);
+        h3i_fail(error, error_size, "out of memory");
+        return 0;
+    }
+    int ok = 1;
+    for (uint32_t ty = 0; ok && ty < (uint32_t)plan_y.count; ty++) {
+        for (uint32_t tx = 0; tx < (uint32_t)plan_x.count && ok; tx++) {
+            uint32_t th = (uint32_t)plan_y.length;
+            uint32_t tw = (uint32_t)plan_x.length;
+            uint32_t sy = (uint32_t)plan_y.starts[ty];
+            uint32_t sx = (uint32_t)plan_x.starts[tx];
+            float *tile =
+                (float *)calloc((size_t)48 * (th / 16) * (tw / 16), 4);
+            if (tile == NULL) {
+                ok = 0;
+                break;
+            }
+            ok = enc_tile(e, rgb, w, sx, sy, tw, th, tile, error, error_size);
+            if (!ok) {
+                free(tile);
+                break;
+            }
+            /* stitch into the global moments buffer. */
+            uint32_t oy = ty > 0 ? (uint32_t)plan_y.overlaps[ty - 1] / 16 : 0;
+            uint32_t ox = tx > 0 ? (uint32_t)plan_x.overlaps[tx - 1] / 16 : 0;
+            uint32_t ly = (uint32_t)plan_y.starts[ty] / 16;
+            uint32_t lx = (uint32_t)plan_x.starts[tx] / 16;
+            for (int c = 0; c < 48 && ok; c++) {
+                for (uint32_t y = 0; y < th / 16; y++) {
+                    for (uint32_t x = 0; x < tw / 16; x++) {
+                        float v = tile[c * (th / 16) * (tw / 16) +
+                                       y * (tw / 16) + x];
+                        if (ty > 0 && y < oy && prev_row[tx] != NULL) {
+                            float a = (float)y / (float)oy;
+                            float av = prev_row[tx][(size_t)c * (th / 16) *
+                                                        (tw / 16) +
+                                                    (th / 16 - oy + y) *
+                                                        (tw / 16) +
+                                                    x];
+                            v = av * (1.0f - a) + v * a;
+                        }
+                        if (tx > 0 && x < ox && cur_row[tx - 1] != NULL) {
+                            float a = (float)x / (float)ox;
+                            float lv = cur_row[tx - 1][(size_t)c * (th / 16) *
+                                                           (tw / 16) +
+                                                       y * (tw / 16) +
+                                                       (tw / 16 - ox + x)];
+                            v = lv * (1.0f - a) + v * a;
+                        }
+                        moments[(size_t)c * LH * LW + (ly + y) * LW + (lx + x)] =
+                            v;
+                    }
+                }
+            }
+            cur_row[tx] = tile;
+        }
+        for (uint32_t tx = 0; tx < (uint32_t)plan_x.count; tx++) {
+            free(prev_row[tx]);
+            prev_row[tx] = cur_row[tx] != NULL ? cur_row[tx] : NULL;
+            cur_row[tx] = NULL;
+        }
+    }
+    for (uint32_t tx = 0; tx < (uint32_t)plan_x.count; tx++) {
+        free(prev_row[tx]);
+        free(cur_row[tx]);
+    }
+    free(prev_row);
+    free(cur_row);
+    if (!ok && error != NULL && error_size != 0 && error[0] == '\0') {
+        h3i_fail(error, error_size, "vae encoder tile failed");
+    }
+    return ok;
+}
