@@ -13,6 +13,31 @@ enum Tab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/* The four user-visible steps of a generation; engine phases map onto
+ * them. Internal so RunState and the progress view share one mapping. */
+enum RunStep: Int, CaseIterable {
+    case encode, prepare, denoise, decode
+
+    static func step(for phase: String) -> RunStep {
+        switch phase {
+        case "encode prompt": return .encode
+        case "load DiT blocks", "refine text": return .prepare
+        case "denoise block", "denoise step": return .denoise
+        case "decode image": return .decode
+        default: return .encode
+        }
+    }
+
+    var titleKey: String {
+        switch self {
+        case .encode: return "gen.step.encode"
+        case .prepare: return "gen.step.prepare"
+        case .denoise: return "gen.step.denoise"
+        case .decode: return "gen.step.decode"
+        }
+    }
+}
+
 struct RunState {
     var phase = ""
     var completed = 0
@@ -20,7 +45,64 @@ struct RunState {
     var params: GenParams
     var startedAt = Date()
 
+    /* Denoise bookkeeping. The engine reports blocks 1..50 (resetting at
+     * every step) plus a step-boundary callback whose completed value is
+     * off-by-one odd (2..7 of 6), so mixing the two made the bar run
+     * backwards at each step start. Instead: count step boundaries and
+     * keep the current block — the sub-progress is then monotonic by
+     * construction. */
+    var denoiseStep = 0          /* steps fully done */
+    var denoiseBlock = 0         /* 0-based block within the current step */
+    var denoiseStepTotal = 6
+    var denoiseBlockTotal = 50
+    var barValue = 0.0           /* monotonic overall fraction */
+
     var elapsed: Double { Date().timeIntervalSince(startedAt) }
+
+    mutating func apply(_ event: ProgressEvent) {
+        switch event.phase {
+        case "denoise block":
+            if event.total > 0 { denoiseBlockTotal = event.total }
+            denoiseBlock = min(max(event.completed - 1, 0),
+                               denoiseBlockTotal - 1)
+        case "denoise step":
+            if event.total > 0 { denoiseStepTotal = event.total }
+            denoiseStep = min(denoiseStep + 1, denoiseStepTotal)
+            denoiseBlock = 0
+        default:
+            break
+        }
+        phase = event.phase
+        completed = event.completed
+        total = event.total
+        barValue = max(barValue, overallFraction)
+    }
+
+    /* Overall 0..1: step index plus that step's own slice. The prepare
+     * step has two sub-phases (streamed weight load, then refine), so
+     * they split its slice in half; everything else is completed/total. */
+    var overallFraction: Double {
+        let steps = Double(RunStep.allCases.count)
+        let index = Double(RunStep.step(for: phase).rawValue)
+        let slice: Double
+        switch phase {
+        case "denoise block", "denoise step":
+            let st = Double(denoiseStepTotal > 0 ? denoiseStepTotal : 6)
+            let bl = Double(denoiseBlockTotal > 0 ? denoiseBlockTotal : 50)
+            slice = min(1, (Double(denoiseStep)
+                            + Double(denoiseBlock) / bl) / st)
+        case "load DiT blocks":
+            slice = total > 0
+                ? 0.5 * min(1, Double(completed) / Double(total)) : 0
+        case "refine text":
+            slice = total > 0
+                ? 0.5 + 0.5 * min(1, Double(completed) / Double(total))
+                : 0.5
+        default:
+            slice = total > 0 ? min(1, Double(completed) / Double(total)) : 0
+        }
+        return min(1, (index + slice) / steps)
+    }
 }
 
 struct RunResult {
@@ -139,11 +221,7 @@ final class AppState: ObservableObject {
             params,
             onProgress: { [weak self] event in
                 Task { @MainActor in
-                    guard let self, var current = self.run else { return }
-                    current.phase = event.phase
-                    current.completed = event.completed
-                    current.total = event.total
-                    self.run = current
+                    self?.run?.apply(event)
                 }
             },
             completion: { [weak self] outcome in

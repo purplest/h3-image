@@ -69,12 +69,7 @@
 "gen.step.prepare" = "Prepare model";
 "gen.step.denoise" = "Denoise";
 "gen.step.decode" = "Decode image";
-"phase.encode" = "Encoding prompt…";
-"phase.load" = "Loading model…";
-"phase.refine" = "Preparing…";
-"phase.block" = "Denoising — block %@";
-"phase.step" = "Denoising — step %@";
-"phase.decode" = "Decoding image…";
+"gen.denoise.detail.fmt" = "Step %d/%d · block %d/%d";
 "run.elapsed.fmt" = "%.1f s elapsed";
 "run.cancel" = "Cancel";
 "run.cancelled" = "Cancelled.";

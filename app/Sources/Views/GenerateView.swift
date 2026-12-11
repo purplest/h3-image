@@ -382,31 +382,6 @@ struct GenerateView: View {
 
 /* ---- run progress sheet: ONE stable panel listing every step ---- */
 
-/* The four user-visible steps of a generation and which engine phase
- * belongs to each. */
-private enum RunStep: Int, CaseIterable {
-    case encode, prepare, denoise, decode
-
-    static func step(for phase: String) -> RunStep {
-        switch phase {
-        case "encode prompt": return .encode
-        case "load DiT blocks", "refine text": return .prepare
-        case "denoise block", "denoise step": return .denoise
-        case "decode image": return .decode
-        default: return .encode
-        }
-    }
-
-    var titleKey: String {
-        switch self {
-        case .encode: return "gen.step.encode"
-        case .prepare: return "gen.step.prepare"
-        case .denoise: return "gen.step.denoise"
-        case .decode: return "gen.step.decode"
-        }
-    }
-}
-
 struct RunProgressView: View {
     @EnvironmentObject var state: AppState
 
@@ -420,13 +395,18 @@ struct RunProgressView: View {
                     stepRow(step, current: current)
                 }
                 if current == .denoise {
-                    /* Sub-detail inside the long denoise step. */
-                    Text(denoiseDetail(run.phase, run.completed, run.total))
+                    /* Sub-detail inside the long denoise step, from the
+                     * tracked counters (monotonic, see RunState). */
+                    Text(String(format: L("gen.denoise.detail.fmt"),
+                                min(run.denoiseStep + 1, run.denoiseStepTotal),
+                                run.denoiseStepTotal,
+                                run.denoiseBlock + 1,
+                                run.denoiseBlockTotal))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: progress(run.phase, run.completed,
-                                             run.total))
+                /* barValue is clamped monotonic in RunState.apply. */
+                ProgressView(value: run.barValue)
                     .frame(width: 340)
                 HStack {
                     TimelineView(.periodic(from: run.startedAt, by: 0.5)) { _ in
@@ -473,29 +453,6 @@ struct RunProgressView: View {
         return Color(nsColor: .tertiaryLabelColor)
     }
 
-    private func denoiseDetail(_ phase: String, _ completed: Int,
-                               _ total: Int) -> String {
-        switch phase {
-        case "denoise block":
-            return L("phase.block", "\(min(completed, total))/\(total)")
-        case "denoise step":
-            /* The engine reports s+1 after the increment, so the last
-             * call can read total+1; clamp for display. */
-            return L("phase.step", "\(min(completed, total))/\(total)")
-        default:
-            return ""
-        }
-    }
-
-    /* Overall bar: steps advance the base, the active step's own
-     * completed/total fills its slice. */
-    private func progress(_ phase: String, _ completed: Int,
-                          _ total: Int) -> Double {
-        let steps = Double(RunStep.allCases.count)
-        let index = Double(RunStep.step(for: phase).rawValue)
-        let slice = total > 0 ? min(1, Double(completed) / Double(total)) : 0
-        return min(1, (index + slice) / steps)
-    }
 }
 
 /* ---- finished result ---- */

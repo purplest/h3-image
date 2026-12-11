@@ -69,12 +69,7 @@
 "gen.step.prepare" = "准备模型";
 "gen.step.denoise" = "去噪";
 "gen.step.decode" = "解码图像";
-"phase.encode" = "正在编码提示词…";
-"phase.load" = "正在加载模型…";
-"phase.refine" = "正在准备…";
-"phase.block" = "去噪中 —— 块 %@";
-"phase.step" = "去噪中 —— 第 %@ 步";
-"phase.decode" = "正在解码图像…";
+"gen.denoise.detail.fmt" = "第 %d/%d 步 · 块 %d/%d";
 "run.elapsed.fmt" = "已用时 %.1f 秒";
 "run.cancel" = "取消";
 "run.cancelled" = "已取消。";
