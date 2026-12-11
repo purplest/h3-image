@@ -371,8 +371,7 @@ h3i_gpu *h3i_gpu_create(const char *shader_source_path,
             MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
             options.mathMode = MTLMathModeSafe;
             const char *nax = getenv("H3I_NAX");
-            BOOL m5 = [gpu.device.name rangeOfString:@"M5"].location !=
-                      NSNotFound;
+            BOOL m5 = h3i_gpu_is_m5((const h3i_gpu *)(__bridge void *)gpu);
             BOOL wantsTensorOps =
                 m5 && (!nax || !*nax || strcmp(nax, "0") != 0);
             if (wantsTensorOps)
@@ -526,6 +525,10 @@ void h3i_gpu_free(h3i_gpu *gpu) {
         object.inflightCommands = nil;
         object.sdpaCache = nil;
         object.linearCache = nil;
+        object.gqaCache = nil;
+        object.mlpCache = nil;
+        object.convCache = nil;
+        object.mpsCommand = nil;
         object.pipelines = nil;
         object.library = nil;
         object.queue = nil;
@@ -544,11 +547,6 @@ int h3i_gpu_is_m5(const h3i_gpu *opaque) {
     return [gpu.device.name rangeOfString:@"M5"].location != NSNotFound;
 }
 
-int h3i_gpu_has_nax_mlp(const h3i_gpu *opaque) {
-    if (!opaque) return 0;
-    H3GPU *gpu = GPU((h3i_gpu *)(void *)opaque);
-    return gpu.tensorOpsEnabled && gpu.tensorOpsMode == 5;
-}
 
 int h3i_gpu_has_int8_mlp(const h3i_gpu *opaque) {
     if (!opaque) return 0;
@@ -624,7 +622,7 @@ static h3i_gpu_tensor *h3i_gpu_tensor_load_file(h3i_gpu *opaque, const char *pat
     if ((uint64_t)bytes > (uint64_t)INT64_MAX - file_offset) return NULL;
     const char *zero_copy = getenv("H3I_ZERO_COPY_WEIGHTS");
     int transformer_weight = strstr(path, "/transformer/") != NULL;
-    int m5 = [gpu.device.name rangeOfString:@"M5"].location != NSNotFound;
+    int m5 = h3i_gpu_is_m5((const h3i_gpu *)(__bridge void *)gpu);
     int map_weight = bytes &&
         ((zero_copy && !strcmp(zero_copy, "1")) ||
          (transformer_weight &&
@@ -1073,6 +1071,15 @@ typedef struct {
     float epsilon;
 } vae_encoder_norm_args;
 typedef struct { uint32_t rows, width; } swiglu_args;
+typedef struct { uint32_t rows, width; } scale_add_args;
+typedef struct {
+    uint32_t rows, width, slots, gate_slot, shift_slot, scale_slot;
+    float epsilon;
+} gate_adaln_args;
+typedef struct {
+    uint32_t rows, input_dim, heads, head_dim, rope_half, head_major;
+    float epsilon;
+} qkv_project_rope_args;
 typedef struct { uint32_t elements, approximate; } gelu_bf16_args;
 typedef struct { uint32_t tokens, vocab_size, width; } embedding_args;
 typedef struct {
@@ -1706,7 +1713,7 @@ int h3i_gpu_scale_add_f32(h3i_gpu *opaque, h3i_gpu_tensor *output,
         TENSOR(scale).dtype != H3I_GPU_F32 ||
         !h3i_gpu_require_elements(gpu, output, count, @"scale-add output") ||
         TENSOR(output).dtype != H3I_GPU_F32) return 0;
-    swiglu_args args = {rows, width};
+    scale_add_args args = {rows, width};
     return h3i_gpu_dispatch_2d(gpu, @"h3i_scale_add_f32", width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:0];
@@ -3616,10 +3623,6 @@ int h3i_gpu_gate_adaln_bf16(
         !h3i_gpu_require_bf16(gpu, output, elements,
                              @"fused gate AdaLN output") ||
         !h3i_gpu_require_command(gpu)) return 0;
-    typedef struct {
-        uint32_t rows, width, slots, gate_slot, shift_slot, scale_slot;
-        float epsilon;
-    } gate_adaln_args;
     gate_adaln_args args = {
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
@@ -3696,10 +3699,6 @@ int h3i_gpu_gate_adaln_quantize_int8(
         !h3i_gpu_require_f32(gpu, quantized_scales, padded_rows,
                             @"fused int8 AdaLN scales") ||
         !h3i_gpu_require_command(gpu)) return 0;
-    typedef struct {
-        uint32_t rows, width, slots, gate_slot, shift_slot, scale_slot;
-        float epsilon;
-    } gate_adaln_args;
     gate_adaln_args args = {
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
@@ -3894,10 +3893,6 @@ int h3i_gpu_grouped_qkv_linear_rope_bf16(
         !h3i_gpu_require_bf16(gpu, value, projected, @"split value") ||
         !h3i_gpu_require_command(gpu)) return 0;
     uint32_t headMajor = getenv("H3I_DISABLE_HEAD_MAJOR_SDPA") == NULL;
-    typedef struct {
-        uint32_t rows, input_dim, heads, head_dim, rope_half, head_major;
-        float epsilon;
-    } qkv_project_rope_args;
     qkv_project_rope_args args = {
         rows, input_dim, heads, head_dim, rope_half, headMajor, epsilon
     };
@@ -4027,10 +4022,6 @@ int h3i_gpu_grouped_qkv_linear_rope_int8(
         h3i_gpu_set_error(gpu, @"int8 M5 QKV projection is unavailable");
         return 0;
     }
-    typedef struct {
-        uint32_t rows, input_dim, heads, head_dim, rope_half, head_major;
-        float epsilon;
-    } qkv_project_rope_args;
     /* The historical layout field now carries fused-epilogue mode bits:
      * bit 1 selects ordered BF16x4 RMS loads, bit 2 packs norm/RoPE by four. */
     uint32_t rms_mode = 1u;
@@ -4791,33 +4782,6 @@ uint64_t h3i_gpu_recommended_working_set(h3i_gpu *opaque) {
     return (uint64_t)gpu.device.recommendedMaxWorkingSetSize;
 }
 
-int h3i_gpu_get_info(h3i_gpu *opaque, h3i_gpu_info *out) {
-    H3GPU *gpu = GPU(opaque);
-    id<MTLDevice> d = gpu.device;
-    memset(out, 0, sizeof *out);
-    snprintf(out->name, sizeof out->name, "%s",
-             d.name.UTF8String ? d.name.UTF8String : "unknown");
-    snprintf(out->architecture, sizeof out->architecture, "Apple GPU");
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
-    if (@available(macOS 13.0, *)) {
-        snprintf(out->architecture, sizeof out->architecture, "%s",
-                 d.architecture.name.UTF8String ? d.architecture.name.UTF8String : "unknown");
-        if ([d supportsFamily:MTLGPUFamilyApple9]) out->apple_gpu_family = 9;
-        else if ([d supportsFamily:MTLGPUFamilyApple8]) out->apple_gpu_family = 8;
-        else if ([d supportsFamily:MTLGPUFamilyApple7]) out->apple_gpu_family = 7;
-        else if ([d supportsFamily:MTLGPUFamilyApple6]) out->apple_gpu_family = 6;
-    }
-#endif
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-    if (@available(macOS 15.0, *)) {
-        out->metal4 = [d supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
-    }
-#endif
-    out->unified_memory = NSProcessInfo.processInfo.physicalMemory;
-    out->recommended_working_set = d.recommendedMaxWorkingSetSize;
-    out->max_buffer_length = d.maxBufferLength;
-    return 1;
-}
 
 typedef struct { uint32_t out_off, raw_off, blocks; } h3i_convert_args;
 typedef struct { uint32_t count; float scale; } h3i_handoff_args;

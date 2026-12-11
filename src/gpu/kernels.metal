@@ -19,14 +19,6 @@ static inline ushort f32_to_bf16(float x) {
 
 /* ---- dequantization (SPEC §5) ------------------------------------------ */
 
-/* h3-image specific kernels (SPEC §5.2–5.4, §6.3.5).
- * Concatenated after shaders.metal; uses its helpers (bf16_to_f32,
- * f32_to_bf16, silu_f, row_tree_sum). Dequantization here is written to be
- * bit-identical with the CPU reference in weights/gguf.c: fma where the
- * spec writes fma, everything else separately-rounded F32. */
-
-/* ---- dequantization (SPEC §5) ------------------------------------------ */
-
 enum {
     T_F32 = 0, T_F16 = 1, T_Q8_0 = 8,
     T_Q2_K = 10, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14,
@@ -558,6 +550,3 @@ kernel void h3i_qkv_rope_bf16(device ushort *q [[buffer(0)]],
         v[obase + d] = src[voff + d];
     }
 }
-
-/* Cooperative variant: one threadgroup per row, one thread per head.
- * Identical per-head math, identical results. */

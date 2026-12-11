@@ -40,7 +40,6 @@ h3i_gpu *h3i_gpu_create(const char *shader_source_path,
                       char *error, size_t error_size);
 void h3i_gpu_free(h3i_gpu *gpu);
 int h3i_gpu_is_m5(const h3i_gpu *gpu);
-int h3i_gpu_has_nax_mlp(const h3i_gpu *gpu);
 int h3i_gpu_has_int8_mlp(const h3i_gpu *gpu);
 
 h3i_gpu_tensor *h3i_gpu_tensor_new_f32(h3i_gpu *gpu, size_t elements);
@@ -624,17 +623,6 @@ int h3i_gpu_silu_mul_bf16(h3i_gpu *gpu, h3i_gpu_tensor *output,
 
 /* ---- h3-image additions (not in h3.c) ---- */
 
-typedef struct {
-    char name[128];
-    char architecture[64];
-    int apple_gpu_family;
-    int metal4;
-    uint64_t unified_memory;
-    uint64_t recommended_working_set;
-    uint64_t max_buffer_length;
-} h3i_gpu_info;
-
-int h3i_gpu_get_info(h3i_gpu *gpu, h3i_gpu_info *out);
 uint64_t h3i_gpu_recommended_working_set(h3i_gpu *gpu);
 void *h3i_gpu_tensor_contents(h3i_gpu_tensor *tensor);
 h3i_gpu_tensor *h3i_gpu_tensor_new_u32(h3i_gpu *gpu, size_t elements);
