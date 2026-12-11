@@ -79,7 +79,9 @@ Findings:
   on each device to pick its number; the tool prints the recommendation.
 
 Status: implemented and wired in as `--neural-split N` (percent of rows
-on the ANE; default 0 = the old behaviour exactly). Per op, the GPU
+on the ANE; default 0 = the old behaviour exactly). Using the flag turns
+the NE path on by itself — the split only exists inside that path, so
+`--neural-engine` is not needed alongside it. Per op, the GPU
 suffix is encoded and committed ahead of the ANE prediction so the two
 engines overlap, then joined at the §5.6 WAIT before the suffix is read
 back into the BF16 output buffer; the ANE keeps the row prefix.

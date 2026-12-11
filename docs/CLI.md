@@ -22,8 +22,8 @@ compact form. Exit codes: 0 ok, 1 runtime error, 2 bad arguments.
 | `-s, --seed N` | RNG seed; the GPU path is deterministic per seed. Default: random per run |
 | `-o, --output FILE` | output PNG (default `h3-image.png`) |
 | `--weights MODE` | `auto`, `resident` or `stream` weight loading (default `auto`: resident when it fits, else streamed) |
-| `--neural-engine` | run the DiT matrix multiplies on the Neural Engine (default off: GPU). Needs `HOME` or a preset `H3I_ANE`; individual ops fall back to the GPU on FP16 overflow |
-| `--neural-split N` | percent (0..99) of each DiT matmul's rows computed on the Neural Engine, the remaining rows concurrently on the GPU; implies `--neural-engine`; default 0 = all rows on the NE. Tune per device with `build/bench_split`; see docs/BENCHMARKS.md |
+| `--neural-engine` | master switch of the Neural Engine path: runs the DiT matrix multiplies on the ANE (default off: GPU). Needs `HOME` or a preset `H3I_ANE`; individual ops fall back to the GPU on FP16 overflow. `--neural-split` refines this path and turns it on by itself |
+| `--neural-split N` | sub-option of the NE path: percent (0..99) of each DiT matmul's rows computed on the Neural Engine, the remaining rows concurrently on the GPU. Using it turns the NE path on by itself — you do **not** need to pass `--neural-engine` as well; `N=0` means no split. It has no effect at all unless the NE path is active. Default 0. Tune per device with `build/bench_split`; see docs/BENCHMARKS.md |
 | `--show` | display the result in the terminal (kitty/Sixel/IT2 protocol detection) |
 | `--profile` | print the profiling summary (also the §5.8 Neural Engine line) |
 | `-q, --quiet` | no banner, progress or summary |
