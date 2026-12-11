@@ -70,7 +70,6 @@ private struct LicensePane: View {
 
 private struct WeightsPane: View {
     @EnvironmentObject var state: AppState
-    @State private var source: WeightsSource = .huggingface
     @State private var busyError: String?
 
     var body: some View {
@@ -85,9 +84,15 @@ private struct WeightsPane: View {
 
             GroupBox {
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker(L("onb.source"), selection: $source) {
-                        Text(L("onb.source.hf")).tag(WeightsSource.huggingface)
+                    /* Bound to the persisted setting so the choice is
+                     * remembered (it is also the re-download source). */
+                    Picker(L("onb.source"), selection: Binding(
+                        get: { state.settings.weightsSource },
+                        set: { value in
+                            state.updateSettings { $0.weightsSource = value }
+                        })) {
                         Text(L("onb.source.ms")).tag(WeightsSource.modelscope)
+                        Text(L("onb.source.hf")).tag(WeightsSource.huggingface)
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 360)
@@ -100,7 +105,8 @@ private struct WeightsPane: View {
                         } else {
                             Button {
                                 busyError = nil
-                                state.beginDownload(source: source)
+                                state.beginDownload(
+                                    source: state.settings.weightsSource)
                             } label: {
                                 Label(L("onb.download"), systemImage: "arrow.down.circle")
                                     .frame(minWidth: 160)

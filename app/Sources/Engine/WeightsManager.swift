@@ -77,6 +77,17 @@ enum HubError: Error, LocalizedError {
 }
 
 enum Hub {
+    /* HF_ENDPOINT mirrors the CLI's modelscope_get.py: point the
+     * HuggingFace route at a mirror (e.g. hf-mirror.com) when the
+     * main site is unreachable. */
+    static var hfBase: String {
+        let env = ProcessInfo.processInfo.environment["HF_ENDPOINT"]
+        if let env, !env.isEmpty {
+            return env.hasSuffix("/") ? String(env.dropLast()) : env
+        }
+        return "https://huggingface.co"
+    }
+
     private static func getJSON(_ url: URL) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -104,7 +115,7 @@ enum Hub {
     static func fileURL(repo: String, path: String, source: WeightsSource) -> URL {
         switch source {
         case .huggingface:
-            return URL(string: "https://huggingface.co/\(repo)/resolve/main/\(path)")!
+            return URL(string: "\(hfBase)/\(repo)/resolve/main/\(path)")!
         case .modelscope:
             let encoded = path.addingPercentEncoding(withAllowedCharacters:
                 CharacterSet(charactersIn: "/")) ?? path
@@ -116,7 +127,7 @@ enum Hub {
         var out: [HubFile] = []
         var cursor = ""
         while true {
-            var urlString = "https://huggingface.co/api/models/\(repo)/tree/main?recursive=true"
+            var urlString = "\(hfBase)/api/models/\(repo)/tree/main?recursive=true"
             if !cursor.isEmpty {
                 urlString += "&cursor=" + cursor
             }

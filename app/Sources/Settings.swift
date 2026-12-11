@@ -85,8 +85,10 @@ struct AppSettings: Codable {
     var splitPercent: Int = 25
     var weightsMode: WeightsMode = .auto
 
-    /* Weights */
-    var weightsSource: WeightsSource = .huggingface
+    /* Weights. ModelScope is the default: HuggingFace is unreachable
+     * from the app's primary network (verified 2026-12-11), and the
+     * CLI's modelscope_get.py defaults the same way. */
+    var weightsSource: WeightsSource = .modelscope
     var weightsPath: String? = nil         /* nil -> app-managed dir */
     var licenseAcceptedVersion: Int = 0
 
