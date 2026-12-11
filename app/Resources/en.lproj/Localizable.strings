@@ -1,0 +1,149 @@
+/* H3 Image — English strings. Keys are stable identifiers; values are
+ * the UI text. % substitutions: %@ string, %.1f seconds, %d/%llu ints. */
+
+/* tabs */
+"tabs.generate" = "Generate";
+"tabs.gallery" = "Gallery";
+"tabs.settings" = "Settings";
+
+/* onboarding */
+"onb.title" = "H3 Image";
+"onb.subtitle" = "Run MiniMax-H3-Image locally on your Mac — text to image and photo editing, no cloud, no command line.";
+"onb.license.title" = "Model license";
+"onb.license.body" = "The model weights are provided by MiniMax under their own license terms, published with each weight repository. By accepting, you agree to those terms and confirm you will use the weights in compliance with them. The application code itself is MIT licensed.";
+"onb.license.link.hf" = "HuggingFace license page";
+"onb.license.link.ms" = "ModelScope license page";
+"onb.license.decline" = "Decline";
+"onb.license.accept" = "Accept and continue";
+"onb.weights.title" = "Get the model weights";
+"onb.weights.note" = "Weights stay on this Mac. If you already downloaded them with the h3-image command line tool, you can point the app at that folder instead.";
+"onb.broken.body" = "The weights folder you chose last time is no longer available. Pick it again, or download a fresh copy.";
+"onb.source" = "Download from";
+"onb.source.hf" = "HuggingFace";
+"onb.source.ms" = "ModelScope";
+"onb.download.hint" = "Downloads the quantized inference set (~26 GiB), verified with SHA-256. You can pause and resume at any time; downloads continue from where they stopped.";
+"onb.download" = "Download weights";
+"onb.pick" = "I already have weights…";
+"onb.pick.hint" = "Choose a folder that contains the H3-Image weights (the app also accepts folders prepared by the h3-image CLI downloader).";
+"onb.pick.prompt" = "Choose";
+"onb.pick.message" = "Select the folder containing the model weights";
+
+/* download progress */
+"dl.retry" = "Retry";
+"dl.pause" = "Pause";
+"dl.resume" = "Resume";
+
+/* generate form */
+"gen.prompt" = "Prompt";
+"gen.refs" = "Reference images (edit mode)";
+"gen.refs.add" = "Add reference images";
+"gen.refs.clear" = "Remove all";
+"gen.refs.hint" = "Drop photos here (up to 16). With references, the prompt becomes an editing instruction.";
+"gen.size" = "Size";
+"gen.preset.square512" = "Square 512 × 512";
+"gen.preset.square1024" = "Square 1024 × 1024";
+"gen.preset.square2048" = "Square 2048 × 2048";
+"gen.preset.landscape" = "Landscape 1536 × 1024";
+"gen.preset.portrait" = "Portrait 1024 × 1536";
+"gen.preset.custom" = "Custom…";
+"gen.size.invalid" = "Enter a size between 16 and 16384 pixels per side.";
+"gen.seed" = "Seed";
+"gen.seed.random" = "Random";
+"gen.seed.fixed" = "Fixed";
+"gen.seed.reuse" = "Reuse last";
+"gen.seed.reuse.none" = "No previous seed yet — a random one will be used.";
+"gen.seed.invalid" = "The seed must be a number.";
+"gen.engine" = "Engine";
+"gen.engine.auto" = "Auto (recommended)";
+"gen.engine.gpu" = "GPU only";
+"gen.engine.ane" = "Neural Engine";
+"gen.engine.split" = "Split ANE + GPU";
+"gen.engine.auto.hint" = "Auto measures both engines on your Mac and moves work to whichever is faster, adapting during the run.";
+"gen.generate" = "Generate";
+"gen.wait.weights" = "Waiting for model weights…";
+"gen.placeholder" = "Your image will appear here.";
+
+/* run progress */
+"phase.encode" = "Encoding prompt…";
+"phase.load" = "Loading model…";
+"phase.refine" = "Preparing…";
+"phase.block" = "Denoising — block %@";
+"phase.step" = "Denoising — step %@";
+"phase.decode" = "Decoding image…";
+"run.elapsed.fmt" = "%.1f s elapsed";
+"run.cancel" = "Cancel";
+"run.cancelled" = "Cancelled.";
+
+/* result */
+"res.save" = "Save…";
+"res.reveal" = "Reveal";
+"res.copy" = "Copy";
+"res.new" = "New";
+"res.params.fmt" = "%d × %d · seed %llu · %@ s";
+
+/* gallery */
+"gal.title" = "Gallery";
+"gal.empty" = "No images yet";
+"gal.empty.hint" = "Everything you generate is kept here with its exact settings.";
+"gal.reload" = "Reload";
+"gal.params" = "Parameters";
+"gal.prompt" = "Prompt";
+"gal.seed" = "Seed";
+"gal.size" = "Size";
+"gal.canvas" = "Canvas";
+"gal.engine" = "Engine";
+"gal.time" = "Time";
+"gal.date" = "Date";
+"gal.refs" = "References";
+"gal.rerun" = "Re-run (load settings)";
+"gal.rerun.asis" = "Re-run as-is";
+"gal.reveal" = "Reveal in Finder";
+"gal.save" = "Save a copy…";
+"gal.delete" = "Delete";
+
+/* settings */
+"set.general" = "General";
+"set.weights" = "Weights";
+"set.storage" = "Storage";
+"set.performance" = "Performance";
+"set.diagnostics" = "Diagnostics";
+"set.language" = "Language";
+"set.language.system" = "System";
+"set.login" = "Open at login";
+"set.about" = "About";
+"set.about.body" = "H3 Image runs MiniMax-H3-Image entirely on this Mac. The engine is open source (MIT); model weights come from MiniMax under their own terms.";
+"set.weights.active" = "Active weights";
+"set.weights.path" = "Folder";
+"set.weights.size" = "Size on disk";
+"set.weights.managed" = "Downloaded and managed by the app";
+"set.weights.reveal" = "Reveal in Finder";
+"set.weights.switch" = "Switch folder…";
+"set.weights.remove" = "Delete downloaded weights";
+"set.weights.remove.confirm" = "Delete the app-downloaded weights (~26 GiB)? You can download them again at any time.";
+"set.weights.none" = "No weights folder is configured.";
+"set.weights.source" = "Download source";
+"set.weights.source.hint" = "Used the next time you download weights.";
+"set.license" = "License";
+"set.license.view" = "View license…";
+"set.license.accepted" = "Accepted (terms version %@)";
+"set.gallery" = "Gallery";
+"set.gallery.location" = "Location";
+"set.gallery.size" = "Size";
+"set.gallery.reveal" = "Open gallery folder";
+"set.output" = "Output";
+"set.output.hint" = "Generated images are saved to the gallery folder above. Use Save… on any image to export a copy wherever you like.";
+"set.engine" = "Engine";
+"set.engine.default" = "Default engine";
+"set.split" = "Split: %@ on the Neural Engine";
+"set.engine.hint" = "Auto picks the best mix of Neural Engine and GPU for this Mac and keeps adapting while it runs.";
+"set.weights.mode" = "Weight loading";
+"set.weights.mode.auto" = "Auto";
+"set.weights.mode.resident" = "Resident";
+"set.weights.mode.stream" = "Streamed";
+"set.weights.mode.hint" = "Resident keeps the model in memory (faster, uses more RAM); Streamed reads from disk (slower, fits small machines). Auto decides.";
+"set.reset.tuning" = "Reset engine settings to defaults";
+"set.diag.copy" = "Copy diagnostics";
+"set.diag.copied" = "Copied";
+"set.diag.folder" = "Open app folder";
+"set.reset.all" = "Reset all settings";
+"set.reset.all.hint" = "Restores defaults. Weights and gallery are kept.";

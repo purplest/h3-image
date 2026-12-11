@@ -19,3 +19,13 @@ jobs:
         run: make -j8
       - name: Test
         run: make test
+
+  # The macOS app (PLAN-macos-app.md): script-built bundle over the
+  # staged app-lib tree. Build only — the weights-gated selftest skips
+  # on a runner with no model dir.
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build app
+        run: make app

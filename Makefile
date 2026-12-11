@@ -19,7 +19,8 @@ AR = ar
 # FP contraction OFF everywhere: the spec's separately-rounded F32 ops must
 # not fuse; explicit fma() calls still emit FMA (SPEC §1.4, §4.0, §5).
 CFLAGS = -std=c11 -O3 -MMD -MP -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
-         -Wno-sign-conversion -ffp-contract=off -D_DARWIN_C_SOURCE -Isrc
+         -Wno-sign-conversion -ffp-contract=off -D_DARWIN_C_SOURCE -Isrc \
+         $(EXTRA_CFLAGS)
 OBJCFLAGS = $(CFLAGS) -fobjc-arc
 FRAMEWORKS = -framework Foundation -framework Metal -framework MetalPerformanceShaders \
              -framework MetalPerformanceShadersGraph -framework Accelerate \
@@ -42,7 +43,7 @@ TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 # SPEC §6.5 quick suite (the full gate is `make test`).
 QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
-.PHONY: all lib app-lib test test-quick check-images bench tools clean tests-build
+.PHONY: all lib app-lib app test test-quick check-images bench tools clean tests-build
 
 all: h3-image build/h3i_shaders.metal
 
@@ -50,14 +51,35 @@ all: h3-image build/h3i_shaders.metal
 # (the CLI) exists — SPEC §1.7 build order step 8.
 lib: build/libh3image.a build/h3i_shaders.metal
 
+# The macOS app links the engine at its own deployment target (macOS 15,
+# per app/Info.plist); these objects carry that minos so the link is
+# clean. They live in build/appobj — not build/app, which app-lib
+# restages from scratch on every run.
+APP_MIN_VERSION ?= 15.0
+APP_LIB_OBJS := $(patsubst %.c,build/appobj/%.c.o,$(LIB_C_SRCS)) \
+                $(patsubst %.m,build/appobj/%.m.o,$(M_SRCS))
+
+build/appobj/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -mmacosx-version-min=$(APP_MIN_VERSION) -c $< -o $@
+
+build/appobj/%.m.o: %.m
+	@mkdir -p $(dir $@)
+	$(CC) $(OBJCFLAGS) -mmacosx-version-min=$(APP_MIN_VERSION) -c $< -o $@
+
+build/appobj/libh3image.a: $(APP_LIB_OBJS)
+	@mkdir -p build/appobj
+	rm -f $@
+	$(AR) rcs $@ $(APP_LIB_OBJS)
+
 # Stage everything the macOS app target needs (PLAN-macos-app.md phase 1):
 # the static library, the shader bundle, the public header tree (consumed
 # with HEADER_SEARCH_PATHS = build/app/include; quoted includes inside the
 # headers are rooted there) and a module map for Swift import.
-app-lib: build/libh3image.a build/h3i_shaders.metal
+app-lib: build/appobj/libh3image.a build/h3i_shaders.metal
 	@rm -rf build/app
 	@mkdir -p build/app/include/app build/app/include/gpu
-	cp build/libh3image.a build/app/libh3image.a
+	cp build/appobj/libh3image.a build/app/libh3image.a
 	cp build/h3i_shaders.metal build/app/h3i_shaders.metal
 	cp src/h3i.h build/app/include/h3i.h
 	cp src/app/api.h src/app/pipeline.h src/app/paths.h src/app/progress.h \
@@ -66,6 +88,13 @@ app-lib: build/libh3image.a build/h3i_shaders.metal
 	@printf 'module h3image {\n    umbrella "include"\n    export *\n}\n' \
 	    > build/app/module.modulemap
 	@echo "staged build/app/ (libh3image.a + h3i_shaders.metal + include/ + module.modulemap)"
+
+# macOS app bundle: build/H3Image.app (PLAN-macos-app.md phase 2).
+# Script-driven (app/build.sh): swiftc + the staged app-lib tree, no
+# .xcodeproj needed; headless bridge check:
+#   build/H3Image.app/Contents/MacOS/H3Image --selftest
+app:
+	./app/build.sh
 
 build/%.c.o: %.c
 	@mkdir -p $(dir $@)

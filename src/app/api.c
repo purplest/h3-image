@@ -46,6 +46,29 @@ static void apply_engine_env(const h3i_app *app)
     }
 }
 
+int h3i_app_validate_weights(const char *model_dir, char *error,
+                             size_t error_size)
+{
+    if (model_dir == NULL || *model_dir == '\0') {
+        h3i_fail(error, error_size, "no weights directory given");
+        return 0;
+    }
+    h3i_paths paths;
+    memset(&paths, 0, sizeof paths);
+    if (!h3i_model_resolve(model_dir, &paths, error, error_size)) {
+        return 0;
+    }
+    if (paths.dit[0] == '\0' || paths.text_encoder[0] == '\0' ||
+        paths.vae[0] == '\0' || paths.tokenizer[0] == '\0') {
+        h3i_fail(error, error_size,
+                 "weights directory %s is missing required components "
+                 "(DiT, text encoder, VAE or tokenizer)",
+                 model_dir);
+        return 0;
+    }
+    return 1;
+}
+
 h3i_app *h3i_app_create(const h3i_app_config *config, char *error,
                         size_t error_size)
 {

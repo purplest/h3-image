@@ -1,0 +1,149 @@
+/* H3 Image — 简体中文。键为稳定标识符，值为界面文字。
+ * 占位符：%@ 字符串，%.1f 秒数，%d/%llu 整数。 */
+
+/* 标签页 */
+"tabs.generate" = "生成";
+"tabs.gallery" = "画廊";
+"tabs.settings" = "设置";
+
+/* 引导流程 */
+"onb.title" = "H3 Image";
+"onb.subtitle" = "在你的 Mac 上本地运行 MiniMax-H3-Image —— 文生图与图片编辑，无需云端，无需命令行。";
+"onb.license.title" = "模型许可证";
+"onb.license.body" = "模型权重由 MiniMax 按其自有许可条款提供，条款随各权重仓库发布。点击接受即表示你同意该条款，并确认将在条款范围内使用权重。应用程序代码本身采用 MIT 许可。";
+"onb.license.link.hf" = "HuggingFace 许可页面";
+"onb.license.link.ms" = "ModelScope 许可页面";
+"onb.license.decline" = "拒绝";
+"onb.license.accept" = "接受并继续";
+"onb.weights.title" = "获取模型权重";
+"onb.weights.note" = "权重只保存在本机上。如果你已用 h3-image 命令行工具下载过权重，也可以直接指向该文件夹。";
+"onb.broken.body" = "上次选择的权重文件夹已不可用。请重新选择，或重新下载。";
+"onb.source" = "下载来源";
+"onb.source.hf" = "HuggingFace";
+"onb.source.ms" = "ModelScope";
+"onb.download.hint" = "下载量化推理权重（约 26 GiB），并以 SHA-256 校验。可随时暂停和继续；下载会从断点续传。";
+"onb.download" = "下载权重";
+"onb.pick" = "我已有权重…";
+"onb.pick.hint" = "选择包含 H3-Image 权重的文件夹（应用也兼容 h3-image 命令行下载器准备的文件夹）。";
+"onb.pick.prompt" = "选择";
+"onb.pick.message" = "选择包含模型权重的文件夹";
+
+/* 下载进度 */
+"dl.retry" = "重试";
+"dl.pause" = "暂停";
+"dl.resume" = "继续";
+
+/* 生成表单 */
+"gen.prompt" = "提示词";
+"gen.refs" = "参考图片（编辑模式）";
+"gen.refs.add" = "添加参考图片";
+"gen.refs.clear" = "全部移除";
+"gen.refs.hint" = "把照片拖到这里（最多 16 张）。添加参考图后，提示词即成为编辑指令。";
+"gen.size" = "尺寸";
+"gen.preset.square512" = "方形 512 × 512";
+"gen.preset.square1024" = "方形 1024 × 1024";
+"gen.preset.square2048" = "方形 2048 × 2048";
+"gen.preset.landscape" = "横版 1536 × 1024";
+"gen.preset.portrait" = "竖版 1024 × 1536";
+"gen.preset.custom" = "自定义…";
+"gen.size.invalid" = "请输入 16 到 16384 之间的边长像素值。";
+"gen.seed" = "种子";
+"gen.seed.random" = "随机";
+"gen.seed.fixed" = "固定";
+"gen.seed.reuse" = "沿用上次";
+"gen.seed.reuse.none" = "还没有上次使用的种子 —— 将使用随机种子。";
+"gen.seed.invalid" = "种子必须是数字。";
+"gen.engine" = "引擎";
+"gen.engine.auto" = "自动（推荐）";
+"gen.engine.gpu" = "仅 GPU";
+"gen.engine.ane" = "神经网络引擎";
+"gen.engine.split" = "ANE + GPU 混合";
+"gen.engine.auto.hint" = "自动模式会实测两个引擎的速度，把任务分给更快的一方，并在运行中持续调整。";
+"gen.generate" = "生成";
+"gen.wait.weights" = "正在等待模型权重…";
+"gen.placeholder" = "生成的图片将显示在这里。";
+
+/* 运行进度 */
+"phase.encode" = "正在编码提示词…";
+"phase.load" = "正在加载模型…";
+"phase.refine" = "正在准备…";
+"phase.block" = "去噪中 —— 块 %@";
+"phase.step" = "去噪中 —— 第 %@ 步";
+"phase.decode" = "正在解码图像…";
+"run.elapsed.fmt" = "已用时 %.1f 秒";
+"run.cancel" = "取消";
+"run.cancelled" = "已取消。";
+
+/* 结果 */
+"res.save" = "保存…";
+"res.reveal" = "访达中显示";
+"res.copy" = "拷贝";
+"res.new" = "新建";
+"res.params.fmt" = "%d × %d · 种子 %llu · %@ 秒";
+
+/* 画廊 */
+"gal.title" = "画廊";
+"gal.empty" = "还没有图片";
+"gal.empty.hint" = "你生成的每张图片都会连同其完整参数保存在这里。";
+"gal.reload" = "刷新";
+"gal.params" = "参数";
+"gal.prompt" = "提示词";
+"gal.seed" = "种子";
+"gal.size" = "尺寸";
+"gal.canvas" = "画布";
+"gal.engine" = "引擎";
+"gal.time" = "耗时";
+"gal.date" = "日期";
+"gal.refs" = "参考图";
+"gal.rerun" = "重新生成（载入设置）";
+"gal.rerun.asis" = "原样重跑";
+"gal.reveal" = "在访达中显示";
+"gal.save" = "保存副本…";
+"gal.delete" = "删除";
+
+/* 设置 */
+"set.general" = "通用";
+"set.weights" = "权重";
+"set.storage" = "存储";
+"set.performance" = "性能";
+"set.diagnostics" = "诊断";
+"set.language" = "语言";
+"set.language.system" = "跟随系统";
+"set.login" = "登录时打开";
+"set.about" = "关于";
+"set.about.body" = "H3 Image 完全在本机运行 MiniMax-H3-Image。引擎为开源项目（MIT）；模型权重来自 MiniMax，遵循其自有条款。";
+"set.weights.active" = "当前权重";
+"set.weights.path" = "文件夹";
+"set.weights.size" = "磁盘占用";
+"set.weights.managed" = "由应用下载并管理";
+"set.weights.reveal" = "在访达中显示";
+"set.weights.switch" = "更换文件夹…";
+"set.weights.remove" = "删除已下载的权重";
+"set.weights.remove.confirm" = "删除应用下载的权重（约 26 GiB）？你可以随时重新下载。";
+"set.weights.none" = "尚未配置权重文件夹。";
+"set.weights.source" = "下载来源";
+"set.weights.source.hint" = "下次下载权重时使用。";
+"set.license" = "许可证";
+"set.license.view" = "查看许可证…";
+"set.license.accepted" = "已接受（条款版本 %@）";
+"set.gallery" = "画廊";
+"set.gallery.location" = "位置";
+"set.gallery.size" = "占用空间";
+"set.gallery.reveal" = "打开画廊文件夹";
+"set.output" = "输出";
+"set.output.hint" = "生成的图片保存在上方画廊文件夹中。对任意图片点按“保存…”即可导出副本到任意位置。";
+"set.engine" = "引擎";
+"set.engine.default" = "默认引擎";
+"set.split" = "混合：%@ 由神经网络引擎承担";
+"set.engine.hint" = "自动模式会为本机挑选神经网络引擎与 GPU 的最佳组合，并在运行中持续调整。";
+"set.weights.mode" = "权重加载方式";
+"set.weights.mode.auto" = "自动";
+"set.weights.mode.resident" = "常驻内存";
+"set.weights.mode.stream" = "流式读取";
+"set.weights.mode.hint" = "常驻内存更快但占用更多内存；流式读取从磁盘读取，更慢但适合小内存机器。自动模式自行决定。";
+"set.reset.tuning" = "将引擎设置恢复为默认";
+"set.diag.copy" = "拷贝诊断信息";
+"set.diag.copied" = "已拷贝";
+"set.diag.folder" = "打开应用文件夹";
+"set.reset.all" = "重置全部设置";
+"set.reset.all.hint" = "恢复默认设置。权重和画廊会保留。";

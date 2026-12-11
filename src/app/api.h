@@ -66,6 +66,13 @@ typedef struct {
 h3i_app *h3i_app_create(const h3i_app_config *config, char *error,
                         size_t error_size);
 
+/* Cheap weights-folder validation without a GPU context: resolves the
+ * directory and checks the required components are present. Returns 1
+ * when the folder is usable, 0 with `error` describing what is missing.
+ * Used by the app's "pick an existing weights folder" flow. */
+int h3i_app_validate_weights(const char *model_dir, char *error,
+                             size_t error_size);
+
 /* One generation. result.rgb is [height][width][3] at the REQUESTED size;
  * free it with h3i_gen_result_free. Returns 1 on success, 0 with `error`
  * filled (including cancellation). */
