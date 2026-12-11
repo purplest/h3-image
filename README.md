@@ -36,24 +36,52 @@ make check-images# recorded image goldens under outputs/check-images
 make tools       # build/psnr, build/bench_gpu, build/inspect
 ```
 
-## Usage
+## Using it
 
-```
-./h3-image -m ~/models/MiniMax-H3-Image -p "a red fox sitting in autumn grass" -o fox.png
-```
+1. **Fetch the weights.** `tools/download.sh gguf` pulls the quantized
+   inference set (~24 GiB) into `~/models/MiniMax-H3-Image-GGUF`; the
+   `official-small` / `official-transformer` / `official-text-encoder` /
+   `official-edit` stages pull the full safetensors set into
+   `~/models/MiniMax-H3-Image`. Both layouts work with `-m`.
+2. **Build.** `make` produces `./h3-image` plus the compiled shader bundle.
+3. **Generate.**
 
-Editing (reference image plus an instruction prompt):
+   ```
+   ./h3-image -m ~/models/MiniMax-H3-Image-GGUF \
+       -p "a red fox sitting in autumn grass" -o fox.png
+   ```
 
-```
-./h3-image -m ~/models/MiniMax-H3-Image \
-    -i examples/reference1.png --prompt-file examples/revised_prompt.edit.txt \
-    -W 1024 -H 1024 --min-area 1048576 -o out.png
-```
+4. **Edit.** Give a reference image (`-i`, up to 16) plus an instruction
+   prompt:
 
-`-m DIR` points at a model directory in either the official safetensors
-layout or a GGUF layout; individual components can be overridden with
-`--diffusion-model`, `--text-encoder`, `--vae` and `--tokenizer`. Run
-`./h3-image -h` for the full flag list and `--info` for device information.
+   ```
+   ./h3-image -m ~/models/MiniMax-H3-Image \
+       -i examples/reference1.png \
+       --prompt-file examples/revised_prompt.edit.txt \
+       -W 1024 -H 1024 --min-area 1048576 -o out.png
+   ```
+
+5. **Knobs.** `-W`/`-H` and `--min-area` set the canvas; `-s` fixes the
+   seed (the GPU path is deterministic per seed); `--weights
+   resident|stream` trades memory against SSD traffic; `--neural-engine`
+   moves the DiT matrix multiplies onto the ANE; `--show` displays the
+   result in the terminal; `--profile` prints a timing summary; `--info`
+   prints device information. `-m DIR` accepts either weight layout and
+   `--diffusion-model`, `--text-encoder`, `--vae`, `--tokenizer` override
+   single components. `./h3-image -h` lists everything.
+
+## Benchmarks
+
+- `make bench` (or `tools/bench.sh WxH RUNS [opts]`) runs back-to-back
+  generations with `--profile`, timing each with `/usr/bin/time -l`. Per-run
+  PNGs, logs, time reports and a summary line land in
+  `outputs/bench-WxH-<stamp>/` (gitignored). Defaults are `1024x1024 2`
+  via `BENCH_ARGS`; `H3I_BENCH_MODEL`, `H3I_BENCH_PROMPT`, `H3I_BENCH_OUT`
+  and `H3I_BENCH_COOLDOWN` override the model dir, prompt, output dir and
+  the pause between runs.
+- `make tools && ./build/bench_gpu [seq]` reports random-data microbench
+  numbers: DiT QKV/MLP BF16 matmuls, attention at 1x/4x token counts and
+  Q4_K→BF16 decode speed.
 
 ## Repository layout
 

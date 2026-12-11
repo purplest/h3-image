@@ -7,6 +7,7 @@
 #   make test       → every build/test_* (stop at first failure), then tests/test_cli.sh
 #   make test-quick → layout weights stream gpu_ops handoff ane + cli
 #   make check-images
+#   make bench      → tools/bench.sh WxH RUNS (BENCH_ARGS, default 1024x1024 2)
 #   make tools      → build/<name> for each tools/*.c
 #   make clean
 
@@ -39,7 +40,7 @@ TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 # SPEC §6.5 quick suite (the full gate is `make test`).
 QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
-.PHONY: all lib test test-quick check-images tools clean tests-build
+.PHONY: all lib test test-quick check-images bench tools clean tests-build
 
 all: h3-image build/h3i_shaders.metal
 
@@ -114,6 +115,12 @@ test-quick: build/h3i_shaders.metal $(addprefix build/,$(QUICK_TESTS))
 
 check-images: all
 	./tests/check_images.sh
+
+# SPEC §6 benchmark script; BENCH_ARGS overrides the default WxH RUNS.
+BENCH_ARGS ?= 1024x1024 2
+
+bench: all tools
+	./tools/bench.sh $(BENCH_ARGS)
 
 tools: $(TOOL_BINS)
 
