@@ -286,6 +286,11 @@ int main(int argc, char **argv)
                 return 2;
             }
             o.neural_split = (int)v;
+            /* implies --neural-engine; set here so the H3I_ANE setup
+             * below (which runs after parsing) sees the NE request */
+            if (o.neural_split > 0) {
+                o.neural = 1;
+            }
         } else if (strcmp(a, "--neural-engine") == 0) {
             o.neural = 1;
         } else if (strcmp(a, "--show") == 0) {
