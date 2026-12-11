@@ -7,11 +7,9 @@
 #include "ane/spec.h"
 #include "app/error.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 struct h3i_ane_runner {
@@ -29,6 +27,21 @@ static const uint32_t H3I_ANE_CIN[H3I_ANE_OPS] = {5376, 7168, 5376, 14336};
 static const uint32_t H3I_ANE_COUT[H3I_ANE_OPS] = {21504, 5376, 14336, 5376};
 static const char *const H3I_ANE_NAME[H3I_ANE_OPS] = {"qkv", "out", "mlpin",
                                                       "down"};
+
+/* mlpin carries two weight matrices (wg, wu); every other op carries
+ * one (w). Input 0 is always the activation "x". */
+static int ane_nweights(int op)
+{
+    return op == 2 ? 3 : 2;
+}
+
+static const char *ane_iname(int op, int i)
+{
+    if (i == 0) {
+        return "x";
+    }
+    return op == 2 ? (i == 1 ? "wg" : "wu") : "w";
+}
 
 uint32_t h3i_ane_rows_for(uint32_t seq)
 {
@@ -154,12 +167,10 @@ static int ane_validate(MLModel *model, int m, uint32_t rows,
         int ok = 1;
         NSDictionary<NSString *, MLFeatureDescription *> *ins =
             model.modelDescription.inputDescriptionsByName;
-        int nw = m == 2 ? 3 : 2;
+        int nw = ane_nweights(m);
         ok = ok && ((int)ins.count == nw);
-        static const char *const INAMES[3] = {"x", "wg", "wu"};
         for (int i = 0; ok && i < nw; i++) {
-            const char *want_name =
-                m == 2 ? INAMES[i] : (i == 0 ? "x" : "w");
+            const char *want_name = ane_iname(m, i);
             uint32_t r0 = i == 0 ? rows : H3I_ANE_CIN[m];
             uint32_t r1 = i == 0 ? H3I_ANE_CIN[m] : H3I_ANE_COUT[m];
             ok = ane_shape_ok(ins[@(want_name)], r0, r1);
@@ -237,7 +248,6 @@ void h3i_ane_runner_free(h3i_ane_runner *runner)
     if (runner == NULL) {
         return;
     }
-    (void)runner;
     free(runner);
 }
 
@@ -262,8 +272,7 @@ int h3i_ane_predict(h3i_ane_runner *runner, int op, void **io,
     @autoreleasepool {
         uint32_t cin = H3I_ANE_CIN[op];
         uint32_t cout = H3I_ANE_COUT[op];
-        int nw = op == 2 ? 3 : 2;
-        static const char *const WNAME[2] = {"w", "wg"};
+        int nw = ane_nweights(op);
         NSMutableDictionary<NSString *, MLMultiArray *> *feats =
             [NSMutableDictionary dictionary];
         NSError *e = nil;
@@ -281,7 +290,7 @@ int h3i_ane_predict(h3i_ane_runner *runner, int op, void **io,
                          e.localizedDescription.UTF8String);
                 return 0;
             }
-            feats[@(op == 2 ? (i == 1 ? "wg" : "wu") : WNAME[0])] = w;
+            feats[@(ane_iname(op, i))] = w;
         }
         MLMultiArray *y = ane_wrap(io[nw], runner->rows, cout, &e);
         if (y == nil) {

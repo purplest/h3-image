@@ -22,10 +22,10 @@ static const uint32_t ANE_COUT[4] = {21504, 5376, 14336, 5376};
 static const char *const ANE_NAME[4] = {"qkv", "out", "mlpin", "down"};
 enum { ANE_R = 64 };
 
-static float *ane_rand(int n, unsigned seed)
+static float *ane_rand(size_t n, unsigned seed)
 {
-    float *v = malloc((size_t)n * sizeof *v);
-    for (int i = 0; i < n; i++) {
+    float *v = malloc(n * sizeof *v);
+    for (size_t i = 0; i < n; i++) {
         seed = seed * 1664525u + 1013904223u;
         v[i] = ((float)((seed >> 8) & 0xffff) / 32768.0f - 1.0f) * 0.5f;
     }
@@ -53,7 +53,7 @@ static double ane_rel_l2(const void *got_h, const float *want, int n)
     return sqrt(se) / (sqrt(sw) + 1e-30);
 }
 
-static void ane_plan_ne(h3i_ane_runner *r, int m, const char *dir)
+static void ane_plan_ne(int m, const char *dir)
 {
     char path[600];
     snprintf(path, sizeof path, "%s/v1/r%u/%s.mlmodelc", dir, ANE_R,
@@ -142,7 +142,7 @@ static void test_ane(void)
           (unsigned long long)h3i_ane_generated(r));
 
     for (int m = 0; m < 4; m++) {
-        ane_plan_ne(r, m, dir);
+        ane_plan_ne(m, dir);
         /* accuracy vs float32 BLAS */
         uint32_t cin = ANE_CIN[m], cout = ANE_COUT[m];
         float *xf = ane_rand((size_t)ANE_R * cin, 100 + m);

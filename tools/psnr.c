@@ -26,8 +26,12 @@ int main(int argc, char **argv)
         return 1;
     }
     if (a.width != b.width || a.height != b.height) {
-        fprintf(stderr, "size mismatch %ux%u vs %ux%u\n", a.width, a.height,
+        fprintf(stderr, "size mismatch %dx%d vs %dx%d\n", a.width, a.height,
                 b.width, b.height);
+        return 1;
+    }
+    if (a.width <= 0 || a.height <= 0) {
+        fprintf(stderr, "degenerate image %dx%d\n", a.width, a.height);
         return 1;
     }
     size_t n = (size_t)a.width * a.height * 3;

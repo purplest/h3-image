@@ -36,8 +36,7 @@ TEST_BINS := $(TEST_C_BINS) $(TEST_M_BINS)
 TOOL_SRCS := $(wildcard tools/*.c)
 TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 
-# SPEC §6.5 quick suite (the remaining tests arrive with their build-order step).
-# test_ane joins the quick suite with the Neural Engine path (step 11).
+# SPEC §6.5 quick suite (the full gate is `make test`).
 QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
 .PHONY: all lib test test-quick check-images tools clean tests-build

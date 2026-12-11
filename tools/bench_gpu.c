@@ -24,12 +24,21 @@ static void fill_bf16(uint16_t *p, size_t n)
     }
 }
 
+static void *xmalloc(size_t n)
+{
+    void *p = malloc(n);
+    if (p == NULL) {
+        fprintf(stderr, "bench_gpu: out of memory\n");
+        exit(1);
+    }
+    return p;
+}
+
 static double bench_linear(h3i_gpu *g, size_t rows, size_t in_w, size_t out_w, int mlp)
 {
-    uint16_t *x = malloc(rows * in_w * 2);
-    uint16_t *w1 = malloc((mlp ? 2 * 14336 : out_w) * in_w * 2);
-    uint16_t *w2 = mlp ? malloc(5376 * 14336 * 2) : NULL;
-    uint16_t *y = malloc(rows * out_w * 2);
+    uint16_t *x = xmalloc(rows * in_w * 2);
+    uint16_t *w1 = xmalloc((mlp ? 2 * 14336 : out_w) * in_w * 2);
+    uint16_t *w2 = mlp ? xmalloc(5376 * 14336 * 2) : NULL;
     fill_bf16(x, rows * in_w);
     fill_bf16(w1, (mlp ? 2 * 14336 : out_w) * in_w);
     if (w2) {
@@ -39,6 +48,11 @@ static double bench_linear(h3i_gpu *g, size_t rows, size_t in_w, size_t out_w, i
     h3i_gpu_tensor *tw1 = h3i_gpu_tensor_from_bf16(g, w1, (mlp ? 2 * 14336 : out_w) * in_w);
     h3i_gpu_tensor *tw2 = w2 ? h3i_gpu_tensor_from_bf16(g, w2, 5376 * 14336) : NULL;
     h3i_gpu_tensor *ty = h3i_gpu_tensor_new_bf16(g, rows * out_w);
+    if (tx == NULL || tw1 == NULL || ty == NULL ||
+        (w2 != NULL && tw2 == NULL)) {
+        fprintf(stderr, "bench_gpu: cannot create GPU tensors\n");
+        exit(1);
+    }
     double best = 1e30;
     for (int it = 0; it < 3; it++) {
         double t0 = h3i_now();
@@ -56,7 +70,6 @@ static double bench_linear(h3i_gpu *g, size_t rows, size_t in_w, size_t out_w, i
             best = dt;
         }
     }
-    (void)y;
     h3i_gpu_tensor_free(tx);
     h3i_gpu_tensor_free(tw1);
     if (tw2) {
@@ -66,7 +79,6 @@ static double bench_linear(h3i_gpu *g, size_t rows, size_t in_w, size_t out_w, i
     free(x);
     free(w1);
     free(w2);
-    free(y);
     return best;
 }
 
@@ -99,10 +111,14 @@ int main(int argc, char **argv)
     for (int mult = 1; mult <= 4; mult *= 4) {
         size_t s = seq * (size_t)mult;
         size_t n = s * 56 * 128;
-        uint16_t *qkv = malloc(n * 2);
+        uint16_t *qkv = xmalloc(n * 2);
         fill_bf16(qkv, n);
         h3i_gpu_tensor *tq = h3i_gpu_tensor_from_bf16(g, qkv, n);
         h3i_gpu_tensor *ty = h3i_gpu_tensor_new_bf16(g, n);
+        if (tq == NULL || ty == NULL) {
+            fprintf(stderr, "bench_gpu: cannot create SDPA tensors\n");
+            return 1;
+        }
         double best = 1e30;
         for (int it = 0; it < 3; it++) {
             double t0 = h3i_now();
@@ -130,8 +146,12 @@ int main(int argc, char **argv)
     size_t elements = 21504ULL * 5376ULL;
     size_t raw_bytes = elements / 256 * 144;
     h3i_gpu_tensor *traw = h3i_gpu_tensor_new_i8(g, raw_bytes);
-    memset(h3i_gpu_tensor_contents(traw), 0x55, raw_bytes);
     h3i_gpu_tensor *tout = h3i_gpu_tensor_new_bf16(g, elements);
+    if (traw == NULL || tout == NULL) {
+        fprintf(stderr, "bench_gpu: cannot create convert tensors\n");
+        return 1;
+    }
+    memset(h3i_gpu_tensor_contents(traw), 0x55, raw_bytes);
     double best = 1e30;
     for (int it = 0; it < 3; it++) {
         double t0 = h3i_now();

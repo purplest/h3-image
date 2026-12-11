@@ -19,24 +19,26 @@ if [ ! -x build/psnr ]; then
     make tools >/dev/null 2>&1 || { echo "skip: cannot build psnr"; exit 0; }
 fi
 P="a red fox sitting in autumn grass"
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT
 run_ne() {
     "$BIN" -m "$MODEL" --neural-engine -p "$P" -s 7 -W 512 -H 512 \
         --min-area 262144 -q -o "$1" 2>"$2"
 }
-run_ne /tmp/ane_gate_a.png /tmp/ane_gate.log || { echo "FAIL: NE run"; exit 1; }
-run_ne /tmp/ane_gate_b.png /dev/null || { echo "FAIL: NE run 2"; exit 1; }
-if ! cmp -s /tmp/ane_gate_a.png /tmp/ane_gate_b.png; then
+run_ne "$WORK/a.png" "$WORK/ne.log" || { echo "FAIL: NE run"; exit 1; }
+run_ne "$WORK/b.png" /dev/null || { echo "FAIL: NE run 2"; exit 1; }
+if ! cmp -s "$WORK/a.png" "$WORK/b.png"; then
     echo "FAIL: NE path not deterministic across runs"
     exit 1
 fi
 "$BIN" -m "$MODEL" -p "$P" -s 7 -W 512 -H 512 --min-area 262144 -q \
-    -o /tmp/ane_gate_gpu.png 2>/dev/null || { echo "FAIL: GPU run"; exit 1; }
-db=$(build/psnr /tmp/ane_gate_gpu.png /tmp/ane_gate_a.png) || exit 1
+    -o "$WORK/gpu.png" 2>/dev/null || { echo "FAIL: GPU run"; exit 1; }
+db=$(build/psnr "$WORK/gpu.png" "$WORK/a.png") || exit 1
 if ! awk -v d="$db" 'BEGIN { exit (d >= 30.0) ? 0 : 1 }'; then
     echo "FAIL: NE vs GPU PSNR $db < 30 dB"
     exit 1
 fi
-if ! grep -q "Neural Engine" /tmp/ane_gate.log; then
+if ! grep -q "Neural Engine" "$WORK/ne.log"; then
     echo "FAIL: NE profile line missing"
     exit 1
 fi
