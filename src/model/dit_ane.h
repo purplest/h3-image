@@ -18,12 +18,12 @@ void h3i_ane_ctx_free(h3i_ane_ctx *ctx);
 /* Run block `b` (0-based) of step `s` per the §5.6 schedule: the four
  * matmuls go to the Neural Engine in FP16 with power-of-two divisors,
  * everything else stays on the GPU. `mtab` is the block's modulation
- * table, `row_map` the per-row time map; `submit_every` is the block
- * submit cadence (SPEC §2.7). Returns 0 on failure. */
+ * table, `row_map` the per-row time map. The §5.6 schedule submits once
+ * per block. Returns 0 on failure. */
 int h3i_ane_block(h3i_ane_ctx *ctx, h3i_dit *d, unsigned b, unsigned s,
                   uint32_t seq, const h3i_gpu_tensor *mtab,
-                  const h3i_gpu_tensor *row_map, unsigned submit_every,
-                  char *error, size_t error_size);
+                  const h3i_gpu_tensor *row_map, char *error,
+                  size_t error_size);
 
 /* §5.8 profile line on stderr. */
 void h3i_ane_profile(const h3i_ane_ctx *ctx);

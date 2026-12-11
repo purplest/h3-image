@@ -52,18 +52,9 @@ static h3i_gpu_tensor *load_res(h3i_dit *d, const char *name, int dtype,
         }                                                                     \
     } while (0)
 
-/* One token-refiner block (SPEC §3.8): plain pre-norm, no AdaLN, no RoPE
- * (rope_half = 0). The block's weights load per refine and are freed after
- * (SPEC §8.1 "loaded, freed after refining"). Returns 0/1. */
-static int refine_one_block(h3i_dit *d, unsigned i, char *error,
-                            size_t error_size)
-{
-    char nm[96];
-    h3i_gpu_tensor *wn1 = NULL, *wn2 = NULL, *wqn = NULL, *wkn = NULL;
-    h3i_gpu_tensor *wqkv = NULL, *wout = NULL, *wfc1 = NULL, *wfc2 = NULL;
-    int ok = 1;
-
-#define TOP(call, label)                                                      \
+/* Same wrapper for the functions whose failure path falls through to a
+ * `cleanup:` label at the end (they free locals and return ok). */
+#define DIT_CLEANUP(call, label)                                              \
     do {                                                                      \
         if (!ok) {                                                            \
             goto cleanup;                                                     \
@@ -76,6 +67,17 @@ static int refine_one_block(h3i_dit *d, unsigned i, char *error,
             }                                                                 \
         }                                                                     \
     } while (0)
+
+/* One token-refiner block (SPEC §3.8): plain pre-norm, no AdaLN, no RoPE
+ * (rope_half = 0). The block's weights load per refine and are freed after
+ * (SPEC §8.1 "loaded, freed after refining"). Returns 0/1. */
+static int refine_one_block(h3i_dit *d, unsigned i, char *error,
+                            size_t error_size)
+{
+    char nm[96];
+    h3i_gpu_tensor *wn1 = NULL, *wn2 = NULL, *wqn = NULL, *wkn = NULL;
+    h3i_gpu_tensor *wqkv = NULL, *wout = NULL, *wfc1 = NULL, *wfc2 = NULL;
+    int ok = 1;
 
     /* Conversion-capable loads encode into the caller's open command
      * buffer (SPEC §4.4), so open it before loading the block weights. */
@@ -116,42 +118,41 @@ static int refine_one_block(h3i_dit *d, unsigned i, char *error,
     }
 
     size_t T = d->layout->text_rows;
-    TOP(h3i_gpu_rms_norm_bf16(d->gpu, d->r_norm, d->refined, wn1,
+    DIT_CLEANUP(h3i_gpu_rms_norm_bf16(d->gpu, d->r_norm, d->refined, wn1,
                               (uint32_t)T, H3I_DIT_HIDDEN, DIT_EPS),
         "refiner attention norm");
-    TOP(h3i_gpu_linear_bf16(d->gpu, d->r_qkv, d->r_norm, wqkv, NULL,
+    DIT_CLEANUP(h3i_gpu_linear_bf16(d->gpu, d->r_qkv, d->r_norm, wqkv, NULL,
                             (uint32_t)T, H3I_DIT_HIDDEN, 3u * DIT_INNER),
         "refiner QKV");
-    TOP(h3i_gpu_qkv_rope_bf16(d->gpu, d->r_query, d->r_key, d->r_value,
+    DIT_CLEANUP(h3i_gpu_qkv_rope_bf16(d->gpu, d->r_query, d->r_key, d->r_value,
                               d->r_qkv, d->rope_cos, d->rope_sin, wqn, wkn,
                               T, DIT_HEADS, DIT_HEAD_DIM, 0, DIT_EPS,
                               d->qkv_grouped),
         "refiner QK norm");
-    TOP(h3i_gpu_sdpa_bf16(d->gpu, d->r_attn, d->r_query, d->r_key, d->r_value,
+    DIT_CLEANUP(h3i_gpu_sdpa_bf16(d->gpu, d->r_attn, d->r_query, d->r_key, d->r_value,
                           (uint32_t)T, DIT_HEADS, DIT_HEAD_DIM, DIT_ATTN_SCALE),
         "refiner attention");
-    TOP(h3i_gpu_linear_bf16(d->gpu, d->r_branch, d->r_attn, wout, NULL,
+    DIT_CLEANUP(h3i_gpu_linear_bf16(d->gpu, d->r_branch, d->r_attn, wout, NULL,
                             (uint32_t)T, DIT_INNER, H3I_DIT_HIDDEN),
         "refiner attention output");
-    TOP(h3i_gpu_add_bf16(d->gpu, d->refined, d->refined, d->r_branch,
+    DIT_CLEANUP(h3i_gpu_add_bf16(d->gpu, d->refined, d->refined, d->r_branch,
                          (uint32_t)(T * H3I_DIT_HIDDEN)),
         "refiner attention residual");
-    TOP(h3i_gpu_rms_norm_bf16(d->gpu, d->r_norm, d->refined, wn2,
+    DIT_CLEANUP(h3i_gpu_rms_norm_bf16(d->gpu, d->r_norm, d->refined, wn2,
                               (uint32_t)T, H3I_DIT_HIDDEN, DIT_EPS),
         "refiner MLP norm");
-    TOP(h3i_gpu_linear_bf16(d->gpu, d->r_fc1, d->r_norm, wfc1, NULL,
+    DIT_CLEANUP(h3i_gpu_linear_bf16(d->gpu, d->r_fc1, d->r_norm, wfc1, NULL,
                             (uint32_t)T, H3I_DIT_HIDDEN, 2u * DIT_FFN),
         "refiner MLP input");
-    TOP(h3i_gpu_swiglu_bf16(d->gpu, d->r_act, d->r_fc1, (uint32_t)T, DIT_FFN),
+    DIT_CLEANUP(h3i_gpu_swiglu_bf16(d->gpu, d->r_act, d->r_fc1, (uint32_t)T, DIT_FFN),
         "refiner SwiGLU");
-    TOP(h3i_gpu_linear_bf16(d->gpu, d->r_branch, d->r_act, wfc2, NULL,
+    DIT_CLEANUP(h3i_gpu_linear_bf16(d->gpu, d->r_branch, d->r_act, wfc2, NULL,
                             (uint32_t)T, DIT_FFN, H3I_DIT_HIDDEN),
         "refiner MLP output");
-    TOP(h3i_gpu_add_bf16(d->gpu, d->refined, d->refined, d->r_branch,
+    DIT_CLEANUP(h3i_gpu_add_bf16(d->gpu, d->refined, d->refined, d->r_branch,
                          (uint32_t)(T * H3I_DIT_HIDDEN)),
         "refiner MLP residual");
-    TOP(h3i_gpu_submit(d->gpu), "submit refiner block");
-#undef TOP
+    DIT_CLEANUP(h3i_gpu_submit(d->gpu), "submit refiner block");
 
 cleanup:
     tfree(&wn1);
@@ -177,30 +178,16 @@ static int dit_head_project(h3i_dit *d, int s, float *v, char *error,
     h3i_gpu_tensor *hw = NULL, *hb = NULL;
     int ok = 1;
 
-#define TOH(call, label)                                                      \
-    do {                                                                      \
-        if (!ok) {                                                            \
-            goto cleanup;                                                     \
-        }                                                                     \
-        ok = (call);                                                          \
-        if (!ok) {                                                            \
-            if (error != NULL && *error == '\0') {                            \
-                h3i_fail(error, error_size, "%s: %s", (label),                \
-                         h3i_gpu_error(d->gpu));                              \
-            }                                                                 \
-        }                                                                     \
-    } while (0)
-
     const h3i_gpu_tensor *ftab = h3i_modulation_final(d->mod);
     /* The last block's submit closed the command buffer. */
-    TOH(h3i_gpu_begin(d->gpu), "begin DiT head");
-    TOH(h3i_gpu_adaln_bf16_offset(d->gpu, d->final_out, d->hidden,
+    DIT_CLEANUP(h3i_gpu_begin(d->gpu), "begin DiT head");
+    DIT_CLEANUP(h3i_gpu_adaln_bf16_offset(d->gpu, d->final_out, d->hidden,
                                   (T + R) * H3I_DIT_HIDDEN, d->final_norm,
                                   ftab, d->final_maps[s], (uint32_t)N,
                                   H3I_DIT_HIDDEN, DIT_FINAL_SLOTS, 0, 1,
                                   DIT_EPS),
         "DiT final AdaLN");
-    TOH(h3i_gpu_cast_bf16_to_f32(d->gpu, d->final_f32, d->final_out,
+    DIT_CLEANUP(h3i_gpu_cast_bf16_to_f32(d->gpu, d->final_f32, d->final_out,
                                  (uint32_t)(N * H3I_DIT_HIDDEN)),
         "DiT final cast");
     hw = h3i_gpu_tensor_from_f32(d->gpu,
@@ -214,10 +201,10 @@ static int dit_head_project(h3i_dit *d, int s, float *v, char *error,
         }
         ok = 0;
     }
-    TOH(h3i_gpu_linear_f32(d->gpu, d->v_out, d->final_f32, hw, hb,
+    DIT_CLEANUP(h3i_gpu_linear_f32(d->gpu, d->v_out, d->final_f32, hw, hb,
                            (uint32_t)N, H3I_DIT_HIDDEN, DIT_VIDEO_PATCH),
         "DiT output head");
-    TOH(h3i_gpu_submit(d->gpu), "submit DiT head");
+    DIT_CLEANUP(h3i_gpu_submit(d->gpu), "submit DiT head");
     if (ok) {
         ok = h3i_gpu_tensor_read_f32(d->v_out, v, N * DIT_VIDEO_PATCH);
         if (!ok && error != NULL && *error == '\0') {
@@ -225,7 +212,6 @@ static int dit_head_project(h3i_dit *d, int s, float *v, char *error,
                      h3i_gpu_error(d->gpu));
         }
     }
-#undef TOH
 
 cleanup:
     tfree(&hw);
@@ -966,7 +952,7 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                 /* SPEC §5.6 schedule lives in dit_ane.c; it acquires the
                  * block weights and submits per block itself. */
                 ok = h3i_ane_block(d->ane, d, b, s, (uint32_t)seq, mtab,
-                                   d->row_maps[s], 1, error, error_size);
+                                   d->row_maps[s], error, error_size);
                 if (!ok) {
                     break;
                 }

@@ -51,17 +51,6 @@ int h3i_text_encode_multimodal_bf16(
                         h3i_text_embedding *output,
                         char *error, size_t error_size);
 
-/* Prefix form used by parity tooling to localize a multimodal mismatch. */
-int h3i_text_encode_multimodal_layers_bf16(
-                        const char *weight_directory,
-                        const char *shader_source_path,
-                        const uint32_t *token_ids, size_t token_count,
-                        const h3i_text_vision_span *spans, size_t span_count,
-                        const uint32_t *position_ids, const uint8_t *tags,
-                        int layer_count,
-                        h3i_text_progress progress, void *progress_opaque,
-                        h3i_text_embedding *output,
-                        char *error, size_t error_size);
 void h3i_text_embedding_free(h3i_text_embedding *embedding);
 
 #endif

@@ -46,7 +46,6 @@ struct h3i_ane_ctx {
     int w16_up_exp[2];
     h3i_gpu_tensor *x16, *qkv16, *heads16, *h16, *y16;
     h3i_gpu_tensor *flag;
-    double ne_seconds;
     double gpu_seconds;
     uint64_t redone;
     int raised;
@@ -250,8 +249,8 @@ static void ane_overflow(h3i_ane_ctx *c, unsigned b, int op)
 
 int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
                   uint32_t seq, const h3i_gpu_tensor *mtab,
-                  const h3i_gpu_tensor *row_map, unsigned submit_every,
-                  char *error, size_t error_size)
+                  const h3i_gpu_tensor *row_map, char *error,
+                  size_t error_size)
 {
     (void)s;
     h3i_gpu *gpu = d->gpu;
@@ -505,7 +504,7 @@ int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
                  h3i_gpu_error(gpu));
         return 0;
     }
-    (void)submit_every;
+    /* SPEC §5.6: the ANE schedule submits once per block. */
     if (!h3i_gpu_submit(gpu)) {
         h3i_fail(error, error_size, "ANE: submit: %s",
                  h3i_gpu_error(gpu));
@@ -524,7 +523,7 @@ void h3i_ane_profile(const h3i_ane_ctx *c)
             "%.1f s; %llu overflowing operations redone on the GPU, %d "
             "divisors raised, %d operations moved to the GPU, %llu output "
             "copies\n",
-            c->ne_seconds + h3i_ane_seconds(c->runner), c->gpu_seconds,
+            h3i_ane_seconds(c->runner), c->gpu_seconds,
             (unsigned long long)c->redone, c->raised, c->moved,
             (unsigned long long)h3i_ane_copies(c->runner));
     static const char *const OPNAME[3] = {"QKV", "attention output", "MLP"};

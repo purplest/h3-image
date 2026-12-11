@@ -26,13 +26,14 @@ int h3i_canvas_resolve(int width, int height, long long min_area,
     if (scale < 1.0) {
         scale = 1.0;
     }
-    double h = nearbyint((double)height * scale / 32.0) * 32.0;
-    double w = nearbyint((double)width * scale / 32.0) * 32.0;
-    if (h < 32.0) {
-        h = 32.0;
+    const double mult = (double)H3I_CANVAS_MULTIPLE;
+    double h = nearbyint((double)height * scale / mult) * mult;
+    double w = nearbyint((double)width * scale / mult) * mult;
+    if (h < mult) {
+        h = mult;
     }
-    if (w < 32.0) {
-        w = 32.0;
+    if (w < mult) {
+        w = mult;
     }
     if (h * w > (double)H3I_MAX_AREA * 1.25) {
         h3i_fail(error, error_size, "canvas %.0fx%.0f exceeds the supported area", w, h);

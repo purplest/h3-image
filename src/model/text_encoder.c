@@ -6,12 +6,12 @@
  * contract. */
 #include "model/text_encoder.h"
 
+#include "app/error.h"
 #include "weights/gguf.h"
 #include "weights/source.h"
 #include "weights/stream.h"
 
 #include <math.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,22 +72,15 @@ typedef struct {
     h3i_gpu_tensor *down;
 } text_layer_weights;
 
-static void fail(char *error, size_t error_size, const char *format, ...) {
-    if (!error || !error_size) return;
-    va_list arguments;
-    va_start(arguments, format);
-    vsnprintf(error, error_size, format, arguments);
-    va_end(arguments);
-}
 
 static int gpu_operation(h3i_gpu *gpu, int ok, char *error,
                          size_t error_size, const char *operation, int layer) {
     if (ok) return 1;
     if (layer >= 0) {
-        fail(error, error_size, "Qwen layer %d %s failed: %s", layer,
+        h3i_fail(error, error_size, "Qwen layer %d %s failed: %s", layer,
              operation, h3i_gpu_error(gpu));
     } else {
-        fail(error, error_size, "Qwen %s failed: %s", operation,
+        h3i_fail(error, error_size, "Qwen %s failed: %s", operation,
              h3i_gpu_error(gpu));
     }
     return 0;
@@ -171,7 +164,7 @@ static int text_encode_bf16_impl(
     if (!weight_directory || !shader_source_path || !token_ids ||
         token_count == 0 || token_count > TEXT_MAX_TOKENS ||
         layer_count < 1 || layer_count > TEXT_LAYERS) {
-        fail(error, error_size, "invalid Qwen encode request");
+        h3i_fail(error, error_size, "invalid Qwen encode request");
         return 0;
     }
     size_t span_cursor = 0;
@@ -181,7 +174,7 @@ static int text_encode_bf16_impl(
             span->start > token_count || span->tokens > token_count - span->start ||
             !span->embeddings || !span->deepstack[0] || !span->deepstack[1] ||
             !span->deepstack[2]) {
-            fail(error, error_size, "invalid Qwen vision presentation span");
+            h3i_fail(error, error_size, "invalid Qwen vision presentation span");
             return 0;
         }
         span_cursor = span->start + span->tokens;
@@ -207,7 +200,7 @@ static int text_encode_bf16_impl(
     float *cosines = malloc(token_count * TEXT_ROPE_HALF * sizeof(*cosines));
     float *sines = malloc(token_count * TEXT_ROPE_HALF * sizeof(*sines));
     if (!cosines || !sines) {
-        fail(error, error_size, "out of memory allocating Qwen RoPE tables");
+        h3i_fail(error, error_size, "out of memory allocating Qwen RoPE tables");
         free(cosines);
         free(sines);
         h3i_gpu_free(gpu);
@@ -262,7 +255,7 @@ static int text_encode_bf16_impl(
     if (span_count) {
         uint16_t *values = calloc(hidden_count, sizeof(*values));
         if (!values) {
-            fail(error, error_size, "out of memory packing Qwen deepstack rows");
+            h3i_fail(error, error_size, "out of memory packing Qwen deepstack rows");
             goto cleanup;
         }
         for (size_t layer = 0; layer < 3; layer++) {
@@ -289,7 +282,7 @@ static int text_encode_bf16_impl(
         if (!activations[index] && (index < 13 || span_count)) ok = 0;
     }
     if (!ok) {
-        fail(error, error_size, "cannot allocate Qwen activations: %s",
+        h3i_fail(error, error_size, "cannot allocate Qwen activations: %s",
              h3i_gpu_error(gpu));
         goto cleanup;
     }
@@ -323,7 +316,7 @@ static int text_encode_bf16_impl(
             if (!h3i_gpu_tensor_write_bf16_range(
                     hidden, span->start * TEXT_HIDDEN, span->embeddings,
                     span->tokens * TEXT_HIDDEN)) {
-                fail(error, error_size, "cannot splice Qwen vision embeddings");
+                h3i_fail(error, error_size, "cannot splice Qwen vision embeddings");
                 ok = 0;
                 break;
             }
@@ -392,14 +385,14 @@ static int text_encode_bf16_impl(
     if (ok) {
         output->values = malloc(hidden_count * sizeof(*output->values));
         if (!output->values) {
-            fail(error, error_size, "out of memory reading Qwen output");
+            h3i_fail(error, error_size, "out of memory reading Qwen output");
             ok = 0;
             goto cleanup;
         }
         if (!h3i_gpu_tensor_read_bf16(hidden, output->values, hidden_count) ||
             !h3i_gpu_get_stats(gpu, &output->gpu_stats)) {
             h3i_text_embedding_free(output);
-            fail(error, error_size, "cannot read completed Qwen output");
+            h3i_fail(error, error_size, "cannot read completed Qwen output");
             ok = 0;
             goto cleanup;
         }
@@ -409,7 +402,7 @@ static int text_encode_bf16_impl(
             output->tags = malloc(token_count * sizeof(*output->tags));
             if (!output->tags) {
                 h3i_text_embedding_free(output);
-                fail(error, error_size, "out of memory reading Qwen tags");
+                h3i_fail(error, error_size, "out of memory reading Qwen tags");
                 ok = 0;
                 goto cleanup;
             }
@@ -450,7 +443,7 @@ int h3i_text_encode_multimodal_bf16(
                         char *error, size_t error_size) {
     if (!spans || !span_count || !position_ids || !tags) {
         if (output) memset(output, 0, sizeof(*output));
-        fail(error, error_size, "multimodal Qwen presentation is incomplete");
+        h3i_fail(error, error_size, "multimodal Qwen presentation is incomplete");
         return 0;
     }
     return text_encode_bf16_impl(
@@ -459,23 +452,3 @@ int h3i_text_encode_multimodal_bf16(
         progress, progress_opaque, output, error, error_size);
 }
 
-int h3i_text_encode_multimodal_layers_bf16(
-                        const char *weight_directory,
-                        const char *shader_source_path,
-                        const uint32_t *token_ids, size_t token_count,
-                        const h3i_text_vision_span *spans, size_t span_count,
-                        const uint32_t *position_ids, const uint8_t *tags,
-                        int layer_count,
-                        h3i_text_progress progress, void *progress_opaque,
-                        h3i_text_embedding *output,
-                        char *error, size_t error_size) {
-    if (!spans || !span_count || !position_ids || !tags) {
-        if (output) memset(output, 0, sizeof(*output));
-        fail(error, error_size, "multimodal Qwen presentation is incomplete");
-        return 0;
-    }
-    return text_encode_bf16_impl(
-        weight_directory, shader_source_path, token_ids, token_count,
-        spans, span_count, position_ids, tags, layer_count,
-        progress, progress_opaque, output, error, error_size);
-}

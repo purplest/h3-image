@@ -56,6 +56,11 @@ static const float default_std[H3I_VAE_LATENT_CHANNELS] = {
 static const float img_mean[3] = {0.485f, 0.456f, 0.406f};
 static const float img_std[3] = {0.229f, 0.224f, 0.225f};
 
+/* Encoder channel plan: (in, out) pairs per down level. */
+static const int CIN[6] = {128, 128, 256, 256, 512, 512};
+static const int COUT[6][2] = {{128, 128}, {256, 256}, {256, 256},
+                                {512, 512}, {512, 512}, {1024, 1024}};
+
 /* ---- config (focused JSON array extraction) ---- */
 
 static int parse_array24(const char *json, const char *key, float *out,
@@ -627,9 +632,6 @@ int h3i_vae_encoder_load(h3i_gpu *gpu, const h3i_source *source,
     } while (0)
     LOAD_K3(conv_in_w, "encoder.conv_in.weight", 128, 3);
     LOAD_1D(conv_in_b, "encoder.conv_in.bias", 128);
-    static const int CIN[6] = {128, 128, 256, 256, 512, 512};
-    static const int COUT[6][2] = {{128, 128}, {256, 256}, {256, 256},
-                                    {512, 512}, {512, 512}, {1024, 1024}};
     for (int l = 0; ok && l < 6; l++) {
         for (int b = 0; b < 2; b++) {
             int ci = b == 0 ? CIN[l] : COUT[l][0];
@@ -770,8 +772,6 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
             }                                                                  \
         }                                                                      \
     } while (0)
-    static const float mean[3] = {0.485f, 0.456f, 0.406f};
-    static const float std[3] = {0.229f, 0.224f, 0.225f};
     size_t nin = (size_t)th * tw * 3;
     float *norm = (float *)malloc(nin * 4);
     if (norm == NULL) {
@@ -783,8 +783,8 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
             for (int c = 0; c < 3; c++) {
                 norm[(y * tw + x) * 3 + c] =
                     ((float)rgb[((sy + y) * w + (sx + x)) * 3 + c] / 255.0f -
-                     mean[c]) /
-                    std[c];
+                     img_mean[c]) /
+                    img_std[c];
             }
         }
     }
@@ -797,9 +797,6 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
     }
     h3i_gpu_tensor *x = h3i_gpu_tensor_from_f32(gpu, norm, nin);
     free(norm);
-    static const int CIN[6] = {128, 128, 256, 256, 512, 512};
-    static const int COUT[6][2] = {{128, 128}, {256, 256}, {256, 256},
-                                   {512, 512}, {512, 512}, {1024, 1024}};
     uint32_t H = th, W = tw;
     h3i_gpu_tensor *tmp = NULL, *ones = NULL, *qo = NULL;
     if (x == NULL) {
@@ -811,12 +808,10 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
         tmp = h3i_gpu_tensor_new_f32(gpu, (size_t)th * tw * 128);
         /* ones tensor for the residual add. */
         if (ok) {
-            ones = NULL;
             float *o1 = (float *)malloc((size_t)th * tw * 128 * 4);
             if (o1 == NULL) {
                 ok = 0;
             } else {
-                memset(o1, 0, (size_t)th * tw * 128 * 4);
                 for (size_t i = 0; i < (size_t)th * tw * 128; i++) {
                     o1[i] = 1.0f;
                 }
@@ -827,7 +822,6 @@ static int enc_tile(h3i_vae_encoder_impl *e, const uint8_t *rgb, uint32_t w,
                 if (ot == NULL) {
                     ok = 0;
                 } else {
-                    h3i_gpu_tensor_free(ones);
                     ones = ot;
                 }
             }
