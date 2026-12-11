@@ -524,8 +524,17 @@ static int parse_header(gguf_ctx *c, h3i_gguf *out)
         t->type = (int)type;
         h3i_type_info ti = h3i_type_info_get((int)type);
         if (ti.block_values != 0 && t->ne[0] % (uint64_t)ti.block_values == 0) {
+            uint64_t blocks = elements / (uint64_t)ti.block_values;
+            /* Reject a wrapped byte count: a crafted header could otherwise
+             * pass the end-of-file check below with a too-small `bytes`. */
+            if (blocks >
+                (UINT64_MAX - (uint64_t)(ti.block_bytes - 1)) /
+                    (uint64_t)ti.block_bytes) {
+                fail(c, "%s: tensor %s is too large", c->path, t->name);
+                return 0;
+            }
             t->supported = 1;
-            t->bytes = elements / (uint64_t)ti.block_values * (uint64_t)ti.block_bytes;
+            t->bytes = blocks * (uint64_t)ti.block_bytes;
         } else {
             t->supported = 0;
             t->bytes = 0;

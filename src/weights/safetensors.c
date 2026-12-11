@@ -613,6 +613,10 @@ int h3i_safetensors_open(const char *path, h3i_safetensors *out,
                     memset(t, 0, sizeof *t);
                     t->name = key; /* ownership moves */
                     if (!parse_tensor(&c, t, data_start, data_size)) {
+                        /* count was not advanced, so free_tensors will not
+                         * see this slot; release the name here. */
+                        free(t->name);
+                        t->name = NULL;
                         break;
                     }
                     out->count++;

@@ -286,6 +286,15 @@ static int h3i_added_match(H3Tokenizer *tokenizer, NSString *text,
     return found;
 }
 
+/* boolValue only on the JSON types that implement it (NSNumber,
+ * NSString); anything else reads as false instead of crashing. */
+static BOOL h3i_json_truthy(id value)
+{
+    return ([value isKindOfClass:NSNumber.class] ||
+            [value isKindOfClass:NSString.class]) &&
+           [value boolValue];
+}
+
 h3i_tokenizer *h3i_tokenizer_load(const char *path, char *error,
                                 size_t error_size) {
     @autoreleasepool {
@@ -313,7 +322,9 @@ h3i_tokenizer *h3i_tokenizer_load(const char *path, char *error,
         }
         NSDictionary *model = config[@"model"];
         NSDictionary *normalizer = config[@"normalizer"];
-        if (![model[@"type"] isEqual:@"BPE"] ||
+        if (![model isKindOfClass:NSDictionary.class] ||
+            ![normalizer isKindOfClass:NSDictionary.class] ||
+            ![model[@"type"] isEqual:@"BPE"] ||
             model[@"unk_token"] != NSNull.null ||
             ![normalizer[@"type"] isEqual:@"NFC"] ||
             ![model[@"vocab"] isKindOfClass:NSDictionary.class] ||
@@ -329,8 +340,25 @@ h3i_tokenizer *h3i_tokenizer_load(const char *path, char *error,
         }
         NSArray *added = config[@"added_tokens"];
         if (!added) added = @[];
-        for (NSDictionary *token in added) {
-            maximum_id = MAX(maximum_id, [token[@"id"] unsignedIntegerValue]);
+        if (![added isKindOfClass:NSArray.class]) {
+            h3i_tok_error(error, error_size,
+                          @"unexpected tokenizer specification");
+            return NULL;
+        }
+        for (id entry in added) {
+            if (![entry isKindOfClass:NSDictionary.class]) {
+                h3i_tok_error(error, error_size,
+                              @"unexpected tokenizer specification");
+                return NULL;
+            }
+            id identifier = ((NSDictionary *)entry)[@"id"];
+            if (![identifier isKindOfClass:NSNumber.class]) {
+                h3i_tok_error(error, error_size,
+                              @"unexpected tokenizer specification");
+                return NULL;
+            }
+            maximum_id =
+                MAX(maximum_id, ((NSNumber *)identifier).unsignedIntegerValue);
         }
         NSMutableArray *inverse_vocab = [NSMutableArray arrayWithCapacity:maximum_id + 1];
         NSMutableArray *inverse_added = [NSMutableArray arrayWithCapacity:maximum_id + 1];
@@ -367,16 +395,27 @@ h3i_tokenizer *h3i_tokenizer_load(const char *path, char *error,
         tokenizer.mergeRanks = ranks;
 
         NSMutableDictionary *added_tokens = [NSMutableDictionary dictionary];
-        for (NSDictionary *token in added) {
-            if ([token[@"single_word"] boolValue] || [token[@"lstrip"] boolValue] ||
-                [token[@"rstrip"] boolValue] || [token[@"normalized"] boolValue]) {
-                h3i_tok_error(error, error_size, @"unsupported added-token policy");
+        for (id entry in added) {
+            NSDictionary *token = entry; /* validated above */
+            if (h3i_json_truthy(token[@"single_word"]) ||
+                h3i_json_truthy(token[@"lstrip"]) ||
+                h3i_json_truthy(token[@"rstrip"]) ||
+                h3i_json_truthy(token[@"normalized"])) {
+                h3i_tok_error(error, error_size,
+                              @"unsupported added-token policy");
                 return NULL;
             }
-            NSString *content = token[@"content"];
-            NSNumber *identifier = token[@"id"];
+            id content = token[@"content"];
+            id identifier = token[@"id"];
+            if (![content isKindOfClass:NSString.class] ||
+                ![identifier isKindOfClass:NSNumber.class]) {
+                h3i_tok_error(error, error_size,
+                              @"unexpected tokenizer specification");
+                return NULL;
+            }
             added_tokens[content] = identifier;
-            inverse_added[identifier.unsignedIntegerValue] = content;
+            inverse_added[((NSNumber *)identifier).unsignedIntegerValue] =
+                (NSString *)content;
         }
         tokenizer.addedTokens = added_tokens;
         tokenizer.inverseAddedTokens = inverse_added;

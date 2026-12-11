@@ -307,8 +307,14 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             spans[r].deepstack[2] = vout.deepstack[2];
         }
         /* Presentation ids: "Picture i: " + vision span per reference, then
-         * the prompt (SPEC §4.4). */
-        size_t cap = prompt_count + nrefs * 4096 + 64;
+         * the prompt (SPEC §4.4). Sized exactly: each reference contributes
+         * at most 63 prefix tokens (prefix[64] chars, one token per char at
+         * most), vision_start, span_m[r] image pads and vision_end. */
+        size_t span_total = 0;
+        for (size_t r = 0; r < nrefs; r++) {
+            span_total += span_m[r];
+        }
+        size_t cap = prompt_count + nrefs * 66 + span_total;
         ids = (uint32_t *)malloc(cap * sizeof *ids);
         tags = (uint8_t *)malloc(cap);
         uint32_t *pt = (uint32_t *)malloc(cap * sizeof *pt);
@@ -321,7 +327,6 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             goto done;
         }
         size_t n = 0;
-        size_t cursor = 0;
         uint32_t next = 0;
         for (size_t r = 0; r < nrefs; r++) {
             char prefix[64];
@@ -336,46 +341,38 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             for (size_t k = 0; k < pc; k++) {
                 ids[n + k] = pids[k];
                 tags[n + k] = 1;
-                pt[cursor + k] = next;
-                ph[cursor + k] = next;
-                pw[cursor + k] = next;
+                pt[n + k] = next;
+                ph[n + k] = next;
+                pw[n + k] = next;
                 next++;
             }
             h3i_tokenizer_ids_free(pids);
             n += pc;
-            cursor += pc;
             ids[n] = 151652; /* <|vision_start|> */
             tags[n] = 0;
             pt[n] = next;
             ph[n] = next;
             pw[n] = next;
             next++;
-            spans[r].start = n;
             n++;
-            cursor++;
+            /* SPEC §4.4: the span starts at the first <|image_pad|> row and
+             * those rows carry the (base, base+r, base+c) mRoPE positions
+             * in merge order (span_m[r] == (grid_h/2)*(grid_w/2)). */
+            spans[r].start = n;
+            const size_t pad_start = n;
             uint32_t base = next;
-            uint32_t R = span_m[r] > 0 ? (uint32_t)span_m[r] : 0;
-            (void)R;
-            for (uint32_t k = 0; k < span_m[r]; k++) {
-                ids[n + k] = 151655; /* <|image_pad|> */
-                tags[n + k] = 0;
-                n++;
-            }
-            cursor = n;
-            /* mRoPE span positions: (base, base+r, base+c) in merge order. */
             uint32_t gh = vis_h[r] / 16, gw = vis_w[r] / 16;
             uint32_t mr = gh / 2, mc = gw / 2;
-            for (uint32_t rr = 0; rr < mr; rr++) {
-                for (uint32_t cc = 0; cc < mc; cc++) {
-                    uint32_t k = rr * mc + cc;
-                    pt[cursor + k] = base;
-                    ph[cursor + k] = base + rr;
-                    pw[cursor + k] = base + cc;
-                }
+            for (uint32_t k = 0; k < span_m[r]; k++) {
+                ids[pad_start + k] = 151655; /* <|image_pad|> */
+                tags[pad_start + k] = 0;
+                uint32_t rr = k / mc, cc = k % mc;
+                pt[pad_start + k] = base;
+                ph[pad_start + k] = base + rr;
+                pw[pad_start + k] = base + cc;
             }
-            cursor += span_m[r];
+            n += span_m[r];
             next = base + (mr > mc ? mr : mc);
-            cursor += span_m[r];
             ids[n] = 151653; /* <|vision_end|> */
             tags[n] = 0;
             pt[n] = next;
@@ -383,7 +380,6 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
             pw[n] = next;
             next++;
             n++;
-            cursor++;
         }
         for (size_t k = 0; k < prompt_count; k++) {
             ids[n + k] = prompt_ids[k];
@@ -503,8 +499,10 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
                      h3i_gpu_error(request->gpu));
             goto done;
         }
-        h3i_vae_config_load(request->paths->vae_config, ref_mean, ref_std,
-                            error, error_size);
+        if (!h3i_vae_config_load(request->paths->vae_config, ref_mean,
+                                 ref_std, error, error_size)) {
+            goto done;
+        }
         for (size_t r = 0; r < nrefs; r++) {
             int w16 = (vae_w[r] / 16) * 16, h16 = (vae_h[r] / 16) * 16;
             int lh_e = ref_lh[r], lw_e = ref_lw[r];
