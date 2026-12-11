@@ -44,25 +44,45 @@ official BF16 weights and long prompts. The crossover is device-dependent
 Question: could a single matmul run partly on the ANE and partly on the
 GPU at the same time, stacking the two engines' throughput? Measured with
 `make tools && ./build/bench_split ROWS` on the DiT qkv shape
-[rows,5376]×[5376,21504], M4 Max, single-shot timings best of three:
+[rows,5376]×[5376,21504], M4 Max, single-shot timings best of three.
+The tool sweeps the ANE row fraction and charges the GPU side for the
+boundary copies a real pipeline split pays (input slice uploaded, output
+slice read back and memcpy'd into the shared buffer suffix):
 
-| rows | ANE full | GPU full | ANE half | GPU half | concurrent wall | overlap | implied hybrid vs GPU full |
-|------|----------|----------|----------|----------|-----------------|---------|----------------------------|
-| 4096 (1024²)  | 109.1 ms | 74.5 ms  | 60.4 ms  | 43.4 ms  | 55.1 ms         | 0.91    | 1.23× (1.81× vs ANE full)  |
-| 16384 (2048²) | 488.7 ms | 268.9 ms | 230.9 ms | 139.1 ms | 228.6 ms        | 0.99    | 1.16× (2.12× vs ANE full)  |
+rows = 4096 (1024²), GPU full 65.0 ms:
 
-"Overlap" is concurrent wall divided by the slower half-engine time:
-~1.0 means the two engines truly run in parallel (no bandwidth
-serialization), which is what the 0.91/0.99 factors show. "Implied
-hybrid" is max(ANE half, GPU half) — what a 50/50 row-split would cost
-for the full row count, against each single-engine time.
+| ANE frac | ANE ms | GPU ms (with copies) | concurrent ms | vs GPU full |
+|----------|--------|----------------------|---------------|-------------|
+| 25%      | 30.9   | 53.4                 | 53.6          | 1.21×       |
+| 50%      | 59.5   | 36.0                 | 58.2          | 1.12×       |
+| 75%      | 90.0   | 18.0                 | 86.0          | 0.76×       |
 
-Reading: the concurrency is real, but the hybrid's margin over the GPU
-path alone is modest (1.16–1.23× on the matmul, before a tuned split
-would shift rows toward the faster engine), and it only applies to the
-matmuls — end-to-end gain is bounded by their share of block time
-(Amdahl), while integration would add a per-split-size model compile,
-an extra two-engine sync per matmul in the §5.6 schedule and split
-management. Verdict: not worth integrating now; the `--neural-engine`
-switch stays as it is. Revisit if matmuls ever approach ~100% of block
-time at the target resolutions.
+rows = 16384 (2048²), GPU full 259.1 ms:
+
+| ANE frac | ANE ms | GPU ms (with copies) | concurrent ms | vs GPU full |
+|----------|--------|----------------------|---------------|-------------|
+| 25%      | 115.0  | 241.1                | 212.1         | 1.22×       |
+| 50%      | 212.7  | 141.6                | 226.1         | 1.15×       |
+| 75%      | 343.2  | 71.1                 | 322.6         | 0.80×       |
+
+Findings:
+
+- The concurrency is real: at 50/50 the concurrent wall equals the
+  slower half (overlap factor 0.91–0.99), so the two engines truly run
+  in parallel with no bandwidth serialization.
+- On this M4 Max the best split is ~25% ANE / 75% GPU: the ANE slice
+  hides completely under the GPU side, giving ~1.2× on the matmul at
+  both scales. Pushing more rows to the ANE (50%) starts to cost; 75%
+  ANE is worse than GPU-only.
+- The optimum is device-dependent — on M1/M3 the ANE is relatively
+  stronger, so the best fraction there will differ. Run `bench_split`
+  on each device to pick its number; the tool prints the recommendation.
+
+Status: the split is measured but **not** wired into the pipeline. The
+planned interface is a `--neural-split N` tag (percent of rows on the
+ANE, default 0 = today's behaviour), implemented in stages: (1) row-range
+GPU matmul helpers for the FP16-intermediate ops (mlpin/down need
+boundary conversions the qkv/out ops don't), (2) split wiring in
+`dit_ane.c` with the §5.6 WAIT points extended to two engines, (3) gates
+and docs. End-to-end gain is bounded by the matmuls' share of block
+time, so the tag ships default-off and per-device-tuned.
