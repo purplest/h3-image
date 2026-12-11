@@ -1,0 +1,544 @@
+/* Neural Engine DiT path (SPEC §5.5-§5.8). The four matmuls of every
+ * block run on the Neural Engine in FP16 with power-of-two divisors; the
+ * residual stream, AdaLN, norms, RoPE, attention and gates stay on the
+ * GPU in BF16/F32. Overflow raises a divisor (or moves the op to the GPU
+ * for good) and the affected step is redone with the BF16 weights. */
+#include "model/dit_ane.h"
+
+#include "ane/ane.h"
+#include "app/error.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define ANE_OP_QKV 0
+#define ANE_OP_OUT 1
+#define ANE_OP_MLP 2
+#define ANE_FLAG_QKV 1u
+#define ANE_FLAG_OUT 2u
+#define ANE_FLAG_MLP 4u
+#define ANE_EXP_STEP 2
+#define ANE_EXP_MAX 14
+
+/* weight-set slots */
+#define ANE_RUN_QKV 0
+#define ANE_RUN_OUT 1
+#define ANE_RUN_MLPIN 2
+#define ANE_RUN_DOWN 3
+#define ANE_W_QKV 0
+#define ANE_W_OUT 1
+#define ANE_W_GATE 2
+#define ANE_W_UP 3
+#define ANE_W_DOWN 4
+#define ANE_W_COUNT 5
+
+struct h3i_ane_ctx {
+    h3i_ane_runner *runner;
+    uint32_t seq;
+    uint32_t rows;
+    int exponent[H3I_DIT_BLOCKS][3];
+    int initial[H3I_DIT_BLOCKS][3];
+    h3i_gpu_tensor *w16[2][ANE_W_COUNT];
+    int w16_block[2];
+    int w16_up_exp[2];
+    h3i_gpu_tensor *x16, *qkv16, *heads16, *h16, *y16;
+    h3i_gpu_tensor *flag;
+    double ne_seconds;
+    double gpu_seconds;
+    uint64_t redone;
+    int raised;
+    int moved;
+};
+
+static const int ANE_INIT_EXP[3] = {0, 2, 4};
+static const struct {
+    unsigned b;
+    int op;
+    int e;
+} ANE_OVERRIDE[] = {{39, ANE_OP_MLP, 8}, {45, ANE_OP_MLP, 8},
+                    {43, ANE_OP_MLP, 6}};
+
+static double ane_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static h3i_gpu_tensor *ane_f16(h3i_gpu *gpu, size_t bytes)
+{
+    h3i_gpu_tensor *t = h3i_gpu_tensor_new_i8(gpu, bytes);
+    if (t != NULL) {
+        memset(h3i_gpu_tensor_contents(t), 0, bytes);
+    }
+    return t;
+}
+
+h3i_ane_ctx *h3i_ane_ctx_create(h3i_dit *d, uint32_t seq, char *error,
+                                size_t error_size)
+{
+    h3i_ane_ctx *c = (h3i_ane_ctx *)calloc(1, sizeof *c);
+    if (c == NULL) {
+        h3i_fail(error, error_size, "ANE: out of memory");
+        return NULL;
+    }
+    c->seq = seq;
+    c->rows = h3i_ane_rows_for(seq);
+    if (c->rows == 0) {
+        h3i_fail(error, error_size, "ANE: empty sequence");
+        free(c);
+        return NULL;
+    }
+    for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
+        for (int o = 0; o < 3; o++) {
+            c->initial[b][o] = ANE_INIT_EXP[o];
+            c->exponent[b][o] = ANE_INIT_EXP[o];
+        }
+    }
+    for (size_t i = 0; i < sizeof ANE_OVERRIDE / sizeof *ANE_OVERRIDE;
+         i++) {
+        c->initial[ANE_OVERRIDE[i].b][ANE_OVERRIDE[i].op] =
+            ANE_OVERRIDE[i].e;
+        c->exponent[ANE_OVERRIDE[i].b][ANE_OVERRIDE[i].op] =
+            ANE_OVERRIDE[i].e;
+    }
+    const char *dir = getenv("H3I_ANE");
+    c->runner = h3i_ane_runner_create(dir, c->rows, error, error_size);
+    if (c->runner == NULL) {
+        free(c);
+        return NULL;
+    }
+    h3i_gpu *gpu = d->gpu;
+    size_t R = c->rows;
+    c->x16 = ane_f16(gpu, R * H3I_DIT_HIDDEN * 2);
+    c->qkv16 = ane_f16(gpu, R * 3u * DIT_INNER * 2);
+    c->heads16 = ane_f16(gpu, R * DIT_INNER * 2);
+    c->h16 = ane_f16(gpu, R * DIT_FFN * 2);
+    c->y16 = ane_f16(gpu, R * H3I_DIT_HIDDEN * 2);
+    c->flag = h3i_gpu_tensor_new_u32(gpu, 1);
+    static const size_t WBYTES[ANE_W_COUNT] = {
+        (size_t)5376 * 21504 * 2, (size_t)7168 * 5376 * 2,
+        (size_t)14336 * 5376 * 2, (size_t)14336 * 5376 * 2,
+        (size_t)14336 * 5376 * 2};
+    int ok = c->x16 != NULL && c->qkv16 != NULL && c->heads16 != NULL &&
+             c->h16 != NULL && c->y16 != NULL && c->flag != NULL;
+    for (int s = 0; ok && s < 2; s++) {
+        for (int i = 0; i < ANE_W_COUNT; i++) {
+            c->w16[s][i] = ane_f16(gpu, WBYTES[i]);
+            ok = ok && c->w16[s][i] != NULL;
+        }
+        c->w16_block[s] = -1;
+    }
+    if (!ok) {
+        h3i_fail(error, error_size, "ANE: cannot allocate buffers: %s",
+                 h3i_gpu_error(gpu));
+        h3i_ane_ctx_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void h3i_ane_ctx_free(h3i_ane_ctx *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    h3i_ane_runner_free(ctx->runner);
+    h3i_gpu_tensor *own[] = {
+        ctx->x16, ctx->qkv16, ctx->heads16, ctx->h16, ctx->y16, ctx->flag};
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++) {
+        if (own[i] != NULL) {
+            h3i_gpu_tensor_free(own[i]);
+        }
+    }
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < ANE_W_COUNT; i++) {
+            if (ctx->w16[s][i] != NULL) {
+                h3i_gpu_tensor_free(ctx->w16[s][i]);
+            }
+        }
+    }
+    free(ctx);
+}
+
+/* Transpose the four BF16 weight matrices into the set's FP16 slots
+ * (SPEC §5.4); the MLP up projection carries the current divisor. */
+static int ane_layout(h3i_ane_ctx *c, h3i_dit *d, unsigned b,
+                      h3i_gpu_tensor **w, char *error, size_t error_size)
+{
+    int set = (int)(b & 1u);
+    int up = c->exponent[b][ANE_OP_MLP];
+    if (up < 0) {
+        up = 0;
+    }
+    c->w16_up_exp[set] = up;
+    float scale_up = ldexpf(1.0f, -up);
+    h3i_gpu *gpu = d->gpu;
+    int ok = h3i_gpu_transpose_bf16_f16(gpu, c->w16[set][ANE_W_QKV], w[0],
+                                        0, 21504, 5376, 1.0f);
+    ok = ok && h3i_gpu_transpose_bf16_f16(gpu, c->w16[set][ANE_W_OUT], w[1],
+                                          0, 5376, 7168, 1.0f);
+    ok = ok && h3i_gpu_transpose_bf16_f16(gpu, c->w16[set][ANE_W_GATE],
+                                          w[2], 0, 14336, 5376, 1.0f);
+    ok = ok && h3i_gpu_transpose_bf16_f16(gpu, c->w16[set][ANE_W_UP], w[2],
+                                          14336, 14336, 5376, scale_up);
+    ok = ok && h3i_gpu_transpose_bf16_f16(gpu, c->w16[set][ANE_W_DOWN],
+                                          w[3], 0, 5376, 14336, 1.0f);
+    if (!ok) {
+        h3i_fail(error, error_size, "ANE: weight layout: %s",
+                 h3i_gpu_error(d->gpu));
+        return 0;
+    }
+    c->w16_block[set] = (int)b;
+    return 1;
+}
+
+/* submit + wait + time, then reopen a command buffer (SPEC §5.6 WAIT). */
+static int ane_wait(h3i_ane_ctx *c, h3i_dit *d, char *error,
+                    size_t error_size)
+{
+    double t0 = ane_now();
+    if (!h3i_gpu_submit(d->gpu)) {
+        h3i_fail(error, error_size, "ANE: wait: %s", h3i_gpu_error(d->gpu));
+        return 0;
+    }
+    c->gpu_seconds += ane_now() - t0;
+    if (!h3i_gpu_begin(d->gpu)) {
+        h3i_fail(error, error_size, "ANE: begin after wait: %s",
+                 h3i_gpu_error(d->gpu));
+        return 0;
+    }
+    return 1;
+}
+
+/* Read and clear the overflow flag through shared memory. */
+static int ane_flag(h3i_ane_ctx *c, h3i_dit *d, uint32_t *bits,
+                    char *error, size_t error_size)
+{
+    uint32_t zero = 0;
+    if (!h3i_gpu_tensor_read_u32(c->flag, bits, 1)) {
+        h3i_fail(error, error_size, "ANE: flag read: %s",
+                 h3i_gpu_error(d->gpu));
+        return 0;
+    }
+    if (!h3i_gpu_tensor_write_u32(c->flag, &zero, 1)) {
+        h3i_fail(error, error_size, "ANE: flag clear: %s",
+                 h3i_gpu_error(d->gpu));
+        return 0;
+    }
+    return 1;
+}
+
+static void ane_overflow(h3i_ane_ctx *c, unsigned b, int op)
+{
+    c->redone++;
+    int e = c->exponent[b][op];
+    if (e >= 0) {
+        int next = e + ANE_EXP_STEP;
+        if (next > ANE_EXP_MAX) {
+            c->exponent[b][op] = -1;
+            c->moved++;
+        } else {
+            c->exponent[b][op] = next;
+            c->raised++;
+        }
+    }
+}
+
+int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
+                  uint32_t seq, const h3i_gpu_tensor *mtab,
+                  const h3i_gpu_tensor *row_map, unsigned submit_every,
+                  char *error, size_t error_size)
+{
+    (void)s;
+    h3i_gpu *gpu = d->gpu;
+    int set = (int)(b & 1u);
+    int *e = c->exponent[b];
+    int prefetch = (b + 1 < H3I_DIT_BLOCKS);
+    if (!h3i_gpu_has_command(gpu) && !h3i_gpu_begin(gpu)) {
+        h3i_fail(error, error_size, "ANE: begin: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    h3i_gpu_tensor *w[4] = {NULL, NULL, NULL, NULL};
+    if (!h3i_stream_acquire(d->stream, b, w, error, error_size)) {
+        return 0;
+    }
+    if (c->w16_block[set] != (int)b) {
+        if (!ane_layout(c, d, b, w, error, error_size)) {
+            return 0;
+        }
+    }
+    /* AdaLN (attention) + FP16 handoff of its output. */
+    if (!h3i_gpu_adaln_bf16(gpu, d->mod_att, d->hidden, d->blocks[b].norm1,
+                            mtab, row_map, seq, H3I_DIT_HIDDEN, DIT_SLOTS,
+                            0, 1, DIT_EPS)) {
+        h3i_fail(error, error_size, "ANE: adaln att: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    if (e[ANE_OP_QKV] >= 0) {
+        if (!h3i_gpu_bf16_to_f16(gpu, c->x16, d->mod_att,
+                                 (size_t)seq * H3I_DIT_HIDDEN,
+                                 ldexpf(1.0f, -e[ANE_OP_QKV]))) {
+            h3i_fail(error, error_size, "ANE: x16: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!ane_wait(c, d, error, error_size)) {
+        return 0;
+    }
+    if (prefetch) {
+        /* Decode + lay out block b+1 into the other set and commit it:
+         * the GPU runs it while this thread calls the NE (SPEC §5.7). */
+        h3i_gpu_tensor *wn[4] = {NULL, NULL, NULL, NULL};
+        if (!h3i_stream_acquire(d->stream, b + 1, wn, error,
+                                error_size)) {
+            return 0;
+        }
+        if (!ane_layout(c, d, b + 1, wn, error, error_size)) {
+            return 0;
+        }
+        if (!h3i_gpu_commit(gpu)) {
+            h3i_fail(error, error_size, "ANE: commit: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (e[ANE_OP_QKV] >= 0) {
+        void *io[3];
+        io[0] = h3i_gpu_tensor_contents(c->x16);
+        io[1] = h3i_gpu_tensor_contents(c->w16[set][ANE_W_QKV]);
+        io[2] = h3i_gpu_tensor_contents(c->qkv16);
+        if (!h3i_ane_predict(c->runner, ANE_RUN_QKV, io, error,
+                             error_size)) {
+            return 0;
+        }
+        if (!h3i_gpu_f16_to_bf16_checked(
+                gpu, d->qkv, c->qkv16, (size_t)seq * 3u * DIT_INNER,
+                ldexpf(1.0f, e[ANE_OP_QKV]), c->flag, ANE_FLAG_QKV)) {
+            h3i_fail(error, error_size, "ANE: qkv back: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    } else {
+        if (!h3i_gpu_linear_bf16(gpu, d->qkv, d->mod_att, w[0], NULL, seq,
+                                 H3I_DIT_HIDDEN, 3u * DIT_INNER)) {
+            h3i_fail(error, error_size, "ANE: qkv gpu: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!h3i_gpu_qkv_rope_bf16(gpu, d->query, d->key, d->value, d->qkv,
+                               d->rope_cos, d->rope_sin, d->blocks[b].q_norm,
+                               d->blocks[b].k_norm, seq, DIT_HEADS,
+                               DIT_HEAD_DIM, DIT_ROPE_HALF, DIT_EPS,
+                               d->qkv_grouped)) {
+        h3i_fail(error, error_size, "ANE: rope: %s", h3i_gpu_error(gpu));
+        return 0;
+    }
+    if (!h3i_gpu_sdpa_bf16(gpu, d->attn, d->query, d->key, d->value, seq,
+                           DIT_HEADS, DIT_HEAD_DIM, DIT_ATTN_SCALE)) {
+        h3i_fail(error, error_size, "ANE: sdpa: %s", h3i_gpu_error(gpu));
+        return 0;
+    }
+    if (e[ANE_OP_OUT] >= 0) {
+        if (!h3i_gpu_bf16_to_f16(gpu, c->heads16, d->attn,
+                                 (size_t)seq * DIT_INNER,
+                                 ldexpf(1.0f, -e[ANE_OP_OUT]))) {
+            h3i_fail(error, error_size, "ANE: heads16: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!ane_wait(c, d, error, error_size)) {
+        return 0;
+    }
+    uint32_t bits = 0;
+    if (!ane_flag(c, d, &bits, error, error_size)) {
+        return 0;
+    }
+    if ((bits & ANE_FLAG_QKV) != 0 && e[ANE_OP_QKV] >= 0) {
+        ane_overflow(c, b, ANE_OP_QKV);
+        if (!h3i_gpu_linear_bf16(gpu, d->qkv, d->mod_att, w[0], NULL, seq,
+                                 H3I_DIT_HIDDEN, 3u * DIT_INNER) ||
+            !h3i_gpu_qkv_rope_bf16(gpu, d->query, d->key, d->value, d->qkv,
+                                   d->rope_cos, d->rope_sin,
+                                   d->blocks[b].q_norm, d->blocks[b].k_norm,
+                                   seq, DIT_HEADS, DIT_HEAD_DIM,
+                                   DIT_ROPE_HALF, DIT_EPS, d->qkv_grouped) ||
+            !h3i_gpu_sdpa_bf16(gpu, d->attn, d->query, d->key, d->value,
+                               seq, DIT_HEADS, DIT_HEAD_DIM, DIT_ATTN_SCALE)) {
+            h3i_fail(error, error_size, "ANE: qkv redo: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+        if (e[ANE_OP_OUT] >= 0) {
+            if (!h3i_gpu_bf16_to_f16(gpu, c->heads16, d->attn,
+                                     (size_t)seq * DIT_INNER,
+                                     ldexpf(1.0f, -e[ANE_OP_OUT]))) {
+                h3i_fail(error, error_size, "ANE: heads16 redo: %s",
+                         h3i_gpu_error(gpu));
+                return 0;
+            }
+        }
+        if (!ane_wait(c, d, error, error_size)) {
+            return 0;
+        }
+    }
+    int out_gpu = e[ANE_OP_OUT] < 0;
+    if (!out_gpu) {
+        void *io[3];
+        io[0] = h3i_gpu_tensor_contents(c->heads16);
+        io[1] = h3i_gpu_tensor_contents(c->w16[set][ANE_W_OUT]);
+        io[2] = h3i_gpu_tensor_contents(c->y16);
+        if (!h3i_ane_predict(c->runner, ANE_RUN_OUT, io, error,
+                             error_size)) {
+            return 0;
+        }
+        if (!h3i_gpu_f16_to_bf16_checked(
+                gpu, d->branch, c->y16, (size_t)seq * H3I_DIT_HIDDEN,
+                ldexpf(1.0f, e[ANE_OP_OUT]), c->flag, ANE_FLAG_OUT)) {
+            h3i_fail(error, error_size, "ANE: out back: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+        if (!ane_wait(c, d, error, error_size)) {
+            return 0;
+        }
+        if (!ane_flag(c, d, &bits, error, error_size)) {
+            return 0;
+        }
+        out_gpu = (bits & ANE_FLAG_OUT) != 0;
+        if (out_gpu) {
+            ane_overflow(c, b, ANE_OP_OUT);
+        }
+    }
+    if (out_gpu) {
+        if (!h3i_gpu_linear_bf16(gpu, d->branch, d->attn, w[1], NULL, seq,
+                                 DIT_INNER, H3I_DIT_HIDDEN)) {
+            h3i_fail(error, error_size, "ANE: out gpu: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!h3i_gpu_gate_bf16(gpu, d->hidden, d->hidden, d->branch, mtab,
+                           row_map, seq, H3I_DIT_HIDDEN, DIT_SLOTS, 2)) {
+        h3i_fail(error, error_size, "ANE: gate att: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    if (!h3i_gpu_adaln_bf16(gpu, d->mod_mlp, d->hidden, d->blocks[b].norm2,
+                            mtab, row_map, seq, H3I_DIT_HIDDEN, DIT_SLOTS,
+                            3, 4, DIT_EPS)) {
+        h3i_fail(error, error_size, "ANE: adaln mlp: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    if (e[ANE_OP_MLP] >= 0) {
+        if (!h3i_gpu_bf16_to_f16(gpu, c->x16, d->mod_mlp,
+                                 (size_t)seq * H3I_DIT_HIDDEN, 1.0f)) {
+            h3i_fail(error, error_size, "ANE: x16 mlp: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!ane_wait(c, d, error, error_size)) {
+        return 0;
+    }
+    int mlp_gpu = e[ANE_OP_MLP] < 0;
+    if (!mlp_gpu) {
+        /* mlpin: {x, wg, wu, h16}; down: {h16, down, y16}. */
+        void *io_mlp[4] = {
+            h3i_gpu_tensor_contents(c->x16),
+            h3i_gpu_tensor_contents(c->w16[set][ANE_W_GATE]),
+            h3i_gpu_tensor_contents(c->w16[set][ANE_W_UP]),
+            h3i_gpu_tensor_contents(c->h16)};
+        void *io_down[3] = {
+            h3i_gpu_tensor_contents(c->h16),
+            h3i_gpu_tensor_contents(c->w16[set][ANE_W_DOWN]),
+            h3i_gpu_tensor_contents(c->y16)};
+        if (!h3i_ane_predict(c->runner, ANE_RUN_MLPIN, io_mlp, error,
+                             error_size) ||
+            !h3i_ane_predict(c->runner, ANE_RUN_DOWN, io_down, error,
+                             error_size)) {
+            return 0;
+        }
+        float scale = ldexpf(1.0f, c->w16_up_exp[set]);
+        if (!h3i_gpu_f16_to_bf16_checked(
+                gpu, d->mlp_out, c->y16, (size_t)seq * H3I_DIT_HIDDEN,
+                scale, c->flag, ANE_FLAG_MLP)) {
+            h3i_fail(error, error_size, "ANE: mlp back: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+        if (!ane_wait(c, d, error, error_size)) {
+            return 0;
+        }
+        if (!ane_flag(c, d, &bits, error, error_size)) {
+            return 0;
+        }
+        mlp_gpu = (bits & ANE_FLAG_MLP) != 0;
+        if (mlp_gpu) {
+            ane_overflow(c, b, ANE_OP_MLP);
+        }
+    }
+    if (mlp_gpu) {
+        if (!h3i_gpu_linear_bf16(gpu, d->fc1_out, d->mod_mlp, w[2], NULL,
+                                 seq, H3I_DIT_HIDDEN, 2u * DIT_FFN) ||
+            !h3i_gpu_swiglu_bf16(gpu, d->activated, d->fc1_out, seq,
+                                 DIT_FFN) ||
+            !h3i_gpu_linear_bf16(gpu, d->mlp_out, d->activated, w[3], NULL,
+                                 seq, DIT_FFN, H3I_DIT_HIDDEN)) {
+            h3i_fail(error, error_size, "ANE: mlp gpu: %s",
+                     h3i_gpu_error(gpu));
+            return 0;
+        }
+    }
+    if (!h3i_gpu_gate_bf16(gpu, d->hidden, d->hidden, d->mlp_out, mtab,
+                           row_map, seq, H3I_DIT_HIDDEN, DIT_SLOTS, 5)) {
+        h3i_fail(error, error_size, "ANE: gate mlp: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    (void)submit_every;
+    if (!h3i_gpu_submit(gpu)) {
+        h3i_fail(error, error_size, "ANE: submit: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    return 1;
+}
+
+void h3i_ane_profile(const h3i_ane_ctx *c)
+{
+    if (c == NULL) {
+        return;
+    }
+    fprintf(stderr,
+            "h3-image: Neural Engine %.1f s in predictions, GPU phases "
+            "%.1f s; %llu overflowing operations redone on the GPU, %d "
+            "divisors raised, %d operations moved to the GPU, %llu output "
+            "copies\n",
+            c->ne_seconds + h3i_ane_seconds(c->runner), c->gpu_seconds,
+            (unsigned long long)c->redone, c->raised, c->moved,
+            (unsigned long long)h3i_ane_copies(c->runner));
+    static const char *const OPNAME[3] = {"QKV", "attention output", "MLP"};
+    for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
+        for (int o = 0; o < 3; o++) {
+            if (c->exponent[b][o] < 0) {
+                fprintf(stderr, "h3-image:   block %u %s: on the GPU\n", b,
+                        OPNAME[o]);
+            } else if (c->exponent[b][o] > c->initial[b][o]) {
+                fprintf(stderr,
+                        "h3-image:   block %u %s: divisor raised from 2^%d "
+                        "to 2^%d\n",
+                        b, OPNAME[o], c->initial[b][o], c->exponent[b][o]);
+            }
+        }
+    }
+}

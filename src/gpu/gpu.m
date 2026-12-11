@@ -948,6 +948,33 @@ int h3i_gpu_continue(h3i_gpu *opaque) {
     return 1;
 }
 
+/* Commit the open command buffer without waiting (SPEC §5.7: the NE
+ * prefetch overlaps GPU work while the calling thread runs prediction).
+ * The buffer joins inflightCommands and is waited on by the next
+ * submit. Returns 0 when no buffer is open. */
+int h3i_gpu_commit(h3i_gpu *opaque) {
+    H3GPU *gpu = GPU(opaque);
+    if (!gpu || !gpu.command) return 0;
+    @autoreleasepool {
+        id<MTLCommandBuffer> command = gpu.command;
+        gpu.command = nil;
+        gpu.mpsCommand = nil;
+        [command commit];
+        [gpu.inflightCommands addObject:command];
+        gpu.command = [gpu.queue commandBuffer];
+        if (!gpu.command) {
+            h3i_gpu_set_error(gpu, @"cannot create command buffer");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int h3i_gpu_has_command(const h3i_gpu *opaque) {
+    const H3GPU *gpu = GPU((h3i_gpu *)(void *)opaque);
+    return gpu != NULL && gpu.command != NULL;
+}
+
 int h3i_gpu_submit(h3i_gpu *opaque) {
     H3GPU *gpu = GPU(opaque);
     if (!gpu || !gpu.command) return 0;

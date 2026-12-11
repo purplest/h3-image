@@ -99,6 +99,10 @@ int h3i_gpu_begin(h3i_gpu *gpu);
  * the same ordered queue. h3i_gpu_submit() waits and validates the whole chain. */
 int h3i_gpu_continue(h3i_gpu *gpu);
 int h3i_gpu_submit(h3i_gpu *gpu);
+/* Commit the open command buffer without waiting (SPEC §5.7). */
+int h3i_gpu_commit(h3i_gpu *gpu);
+/* Nonzero when a command buffer is open for encoding. */
+int h3i_gpu_has_command(const h3i_gpu *gpu);
 const char *h3i_gpu_error(const h3i_gpu *gpu);
 int h3i_gpu_get_stats(const h3i_gpu *gpu, h3i_gpu_stats *stats);
 /* Optional benchmark labels. With H3I_PROFILE set, marks and context teardown

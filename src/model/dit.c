@@ -11,6 +11,7 @@
 
 #include "app/error.h"
 #include "io/host.h"
+#include "model/dit_ane.h"
 #include "model/dit_internal.h"
 #include "weights/gguf.h"
 
@@ -889,6 +890,21 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
         }
         free(z);
     }
+    /* SPEC §5: H3I_ANE=DIR enables the Neural Engine DiT path. The stream
+     * needs its second slot set so block b+1 can decode while block b
+     * runs (SPEC §5.7). */
+    const char *ane_dir = getenv("H3I_ANE");
+    if (ok && ane_dir != NULL && *ane_dir != '\0') {
+        if (!h3i_stream_double_slots(d->stream, error, error_size)) {
+            ok = 0;
+        }
+    }
+    if (ok && ane_dir != NULL && *ane_dir != '\0') {
+        d->ane = h3i_ane_ctx_create(d, (uint32_t)seq, error, error_size);
+        if (d->ane == NULL) {
+            ok = 0;
+        }
+    }
     for (int s = 0, step_retries = 0; ok && s < H3I_STEPS;) {
         memcpy(rows_snap, image_rows + R * DIT_VIDEO_PATCH,
                (size_t)N * DIT_VIDEO_PATCH * sizeof *rows_snap);
@@ -945,8 +961,18 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                 ok = 0;
                 break;
             }
-            h3i_gpu_tensor *w[4] = { NULL, NULL, NULL, NULL };
             const h3i_gpu_tensor *mtab = h3i_modulation_block(d->mod, (int)b);
+            if (d->ane != NULL) {
+                /* SPEC §5.6 schedule lives in dit_ane.c; it acquires the
+                 * block weights and submits per block itself. */
+                ok = h3i_ane_block(d->ane, d, b, s, (uint32_t)seq, mtab,
+                                   d->row_maps[s], 1, error, error_size);
+                if (!ok) {
+                    break;
+                }
+                continue;
+            }
+            h3i_gpu_tensor *w[4] = { NULL, NULL, NULL, NULL };
             TRY(h3i_stream_acquire(d->stream, b, w, error, error_size),
                 "acquire block weights");
             if (getenv("H3I_SKIP_ADALN")) {
@@ -1156,6 +1182,11 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
     }
 
 done:
+    if (d->ane != NULL) {
+        h3i_ane_profile(d->ane);
+        h3i_ane_ctx_free(d->ane);
+        d->ane = NULL;
+    }
     tfree(&text);
     free(v);
     free(rows_snap);

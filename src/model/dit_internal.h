@@ -35,6 +35,8 @@ typedef struct {
     h3i_gpu_tensor *k_norm;       /* [128] BF16 */
 } h3i_dit_small;
 
+struct h3i_ane_ctx; /* SPEC §5 Neural Engine path (NULL = GPU) */
+
 typedef struct h3i_dit {
     h3i_gpu *gpu;
     const h3i_source *source;
@@ -79,6 +81,8 @@ typedef struct h3i_dit {
     h3i_gpu_tensor *r_norm, *r_qkv;
     h3i_gpu_tensor *r_query, *r_key, *r_value, *r_attn;
     h3i_gpu_tensor *r_branch, *r_fc1, *r_act;
+
+    struct h3i_ane_ctx *ane;      /* SPEC §5: NE ctx or NULL */
 
     h3i_dit_progress progress;
     void *progress_opaque;
