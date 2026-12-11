@@ -39,8 +39,13 @@ final class AppState: ObservableObject {
     @Published var weightsManaged = false
     @Published var weightsBroken = false     /* a custom path went missing */
 
-    /* Run */
+    /* Run. showRunProgress flips exactly ONCE per generation and stays
+     * true until it finishes: the progress sheet must never be bound to
+     * `run` itself, which changes ~300 times per run (once per denoise
+     * block) — rapid binding changes made SwiftUI re-present the sheet,
+     * popping a window per step. */
     @Published var run: RunState?
+    @Published var showRunProgress = false
     @Published var result: RunResult?
     @Published var errorMessage: String?
     @Published var cancelled = false
@@ -125,6 +130,7 @@ final class AppState: ObservableObject {
         params.weightsModeRaw = settings.weightsMode.configRaw
 
         run = RunState(params: params)
+        showRunProgress = true
         result = nil
         errorMessage = nil
         cancelled = false
@@ -152,6 +158,7 @@ final class AppState: ObservableObject {
     private func finishGeneration(_ outcome: Result<GenOutput, GenError>) {
         let params = run?.params
         run = nil
+        showRunProgress = false
         switch outcome {
         case .failure(.cancelled):
             cancelled = true

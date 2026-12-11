@@ -33,8 +33,9 @@ struct GenerateView: View {
             resultPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .sheet(isPresented: .init(get: { state.run != nil },
-                                  set: { _ in })) {
+        /* Presented from the stored flag (flips once per run), never
+         * from `run` — see AppState.showRunProgress. */
+        .sheet(isPresented: $state.showRunProgress) {
             RunProgressView()
         }
         .onAppear(perform: loadFromSettings)
@@ -379,57 +380,121 @@ struct GenerateView: View {
     }
 }
 
-/* ---- run progress sheet ---- */
+/* ---- run progress sheet: ONE stable panel listing every step ---- */
+
+/* The four user-visible steps of a generation and which engine phase
+ * belongs to each. */
+private enum RunStep: Int, CaseIterable {
+    case encode, prepare, denoise, decode
+
+    static func step(for phase: String) -> RunStep {
+        switch phase {
+        case "encode prompt": return .encode
+        case "load DiT blocks", "refine text": return .prepare
+        case "denoise block", "denoise step": return .denoise
+        case "decode image": return .decode
+        default: return .encode
+        }
+    }
+
+    var titleKey: String {
+        switch self {
+        case .encode: return "gen.step.encode"
+        case .prepare: return "gen.step.prepare"
+        case .denoise: return "gen.step.denoise"
+        case .decode: return "gen.step.decode"
+        }
+    }
+}
 
 struct RunProgressView: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L("gen.running"))
+                .font(.headline)
             if let run = state.run {
-                Text(phaseLabel(run.phase, run.completed, run.total))
-                    .font(.headline)
-                ProgressView(value: progress(run.completed, run.total))
-                    .frame(width: 320)
-                TimelineView(.periodic(from: run.startedAt, by: 0.5)) { _ in
-                    Text(String(format: L("run.elapsed.fmt"), run.elapsed))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                let current = RunStep.step(for: run.phase)
+                ForEach(RunStep.allCases, id: \.rawValue) { step in
+                    stepRow(step, current: current)
                 }
-                Button {
-                    state.cancelGeneration()
-                } label: {
-                    Label(L("run.cancel"), systemImage: "stop.circle")
+                if current == .denoise {
+                    /* Sub-detail inside the long denoise step. */
+                    Text(denoiseDetail(run.phase, run.completed, run.total))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: progress(run.phase, run.completed,
+                                             run.total))
+                    .frame(width: 340)
+                HStack {
+                    TimelineView(.periodic(from: run.startedAt, by: 0.5)) { _ in
+                        Text(String(format: L("run.elapsed.fmt"), run.elapsed))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                    Button {
+                        state.cancelGeneration()
+                    } label: {
+                        Label(L("run.cancel"), systemImage: "stop.circle")
+                    }
                 }
             } else {
                 ProgressView()
             }
         }
-        .padding(32)
+        .padding(28)
+        .frame(width: 420)
     }
 
-    private func progress(_ completed: Int, _ total: Int) -> Double {
-        guard total > 0 else { return 0 }
-        return min(1, Double(completed) / Double(total))
+    private func stepRow(_ step: RunStep, current: RunStep) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol(step, current: current))
+                .foregroundStyle(color(step, current: current))
+                .frame(width: 16)
+            Text(L(step.titleKey))
+                .foregroundStyle(step == current ? .primary : .secondary)
+            Spacer()
+        }
+        .font(.callout)
     }
 
-    private func phaseLabel(_ phase: String, _ completed: Int,
-                            _ total: Int) -> String {
+    private func symbol(_ step: RunStep, current: RunStep) -> String {
+        if step.rawValue < current.rawValue { return "checkmark.circle.fill" }
+        if step == current { return "circle.lefthalf.filled" }
+        return "circle"
+    }
+
+    private func color(_ step: RunStep, current: RunStep) -> Color {
+        if step.rawValue < current.rawValue { return .green }
+        if step == current { return .accentColor }
+        return Color(nsColor: .tertiaryLabelColor)
+    }
+
+    private func denoiseDetail(_ phase: String, _ completed: Int,
+                               _ total: Int) -> String {
         switch phase {
-        case "encode prompt": return L("phase.encode")
-        case "load DiT blocks": return L("phase.load")
-        case "refine text": return L("phase.refine")
         case "denoise block":
-            return L("phase.block",
-                     "\(min(completed, total))/\(total)")
+            return L("phase.block", "\(min(completed, total))/\(total)")
         case "denoise step":
             /* The engine reports s+1 after the increment, so the last
              * call can read total+1; clamp for display. */
-            return L("phase.step",
-                     "\(min(completed, total))/\(total)")
-        case "decode image": return L("phase.decode")
-        default: return phase
+            return L("phase.step", "\(min(completed, total))/\(total)")
+        default:
+            return ""
         }
+    }
+
+    /* Overall bar: steps advance the base, the active step's own
+     * completed/total fills its slice. */
+    private func progress(_ phase: String, _ completed: Int,
+                          _ total: Int) -> Double {
+        let steps = Double(RunStep.allCases.count)
+        let index = Double(RunStep.step(for: phase).rawValue)
+        let slice = total > 0 ? min(1, Double(completed) / Double(total)) : 0
+        return min(1, (index + slice) / steps)
     }
 }
 

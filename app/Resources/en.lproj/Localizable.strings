@@ -64,6 +64,11 @@
 "gen.placeholder" = "Your image will appear here.";
 
 /* run progress */
+"gen.running" = "Generating…";
+"gen.step.encode" = "Encode prompt";
+"gen.step.prepare" = "Prepare model";
+"gen.step.denoise" = "Denoise";
+"gen.step.decode" = "Decode image";
 "phase.encode" = "Encoding prompt…";
 "phase.load" = "Loading model…";
 "phase.refine" = "Preparing…";

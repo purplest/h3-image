@@ -64,6 +64,11 @@
 "gen.placeholder" = "生成的图片将显示在这里。";
 
 /* 运行进度 */
+"gen.running" = "正在生成…";
+"gen.step.encode" = "编码提示词";
+"gen.step.prepare" = "准备模型";
+"gen.step.denoise" = "去噪";
+"gen.step.decode" = "解码图像";
 "phase.encode" = "正在编码提示词…";
 "phase.load" = "正在加载模型…";
 "phase.refine" = "正在准备…";
