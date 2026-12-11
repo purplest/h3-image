@@ -64,6 +64,23 @@ enum Selftest {
                                  output.secondsTotal, output.secondsText,
                                  output.secondsDit, output.secondsVae,
                                  hash))
+                    /* The GUI renders through CGImage/NSBitmapImageRep;
+                     * verify that path too (a blank-result bug shipped
+                     * once because this check was missing). */
+                    guard let png = Gallery.pngData(pixels: output.pixels,
+                                                    width: output.width,
+                                                    height: output.height),
+                          png.count > 100,
+                          let ns = Gallery.nsImage(pixels: output.pixels,
+                                                   width: output.width,
+                                                   height: output.height),
+                          ns.isValid,
+                          ns.size.width == CGFloat(output.width),
+                          ns.size.height == CGFloat(output.height) else {
+                        print("selftest: FAIL — pixels do not encode to a valid image")
+                        break
+                    }
+                    print("selftest: image path ok (png \(png.count) bytes, \(output.width)x\(output.height))")
                     box.exitCode = 0
                 case .failure(.cancelled):
                     print("selftest: FAIL — cancelled unexpectedly")

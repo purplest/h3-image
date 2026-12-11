@@ -113,29 +113,36 @@ final class Gallery: ObservableObject {
         return "\(stamp)-\(UUID().uuidString.prefix(8).lowercased())"
     }
 
-    /* RGB pixels + dimensions -> PNG data (requested size). */
-    static func pngData(pixels: Data, width: Int, height: Int) -> Data? {
+    /* RGB pixels + dimensions -> PNG data (requested size). Pure
+     * functions, so they stay callable off the main actor (selftest). */
+    nonisolated static func pngData(pixels: Data, width: Int,
+                                    height: Int) -> Data? {
         guard let cg = makeCGImage(pixels: pixels, width: width,
                                    height: height) else { return nil }
         let rep = NSBitmapImageRep(cgImage: cg)
         return rep.representation(using: .png, properties: [:])
     }
 
-    static func nsImage(pixels: Data, width: Int, height: Int) -> NSImage? {
+    nonisolated static func nsImage(pixels: Data, width: Int,
+                                    height: Int) -> NSImage? {
         guard let cg = makeCGImage(pixels: pixels, width: width,
                                    height: height) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
     }
 
-    private static func makeCGImage(pixels: Data, width: Int,
-                                    height: Int) -> CGImage? {
+    private nonisolated static func makeCGImage(pixels: Data, width: Int,
+                                                height: Int) -> CGImage? {
         guard let provider = CGDataProvider(data: pixels as CFData),
               pixels.count == width * height * 3 else { return nil }
+        /* 24bpp packed RGB: the alpha info must be `none` (0). The
+         * SkipLast and SkipFirst variants describe 32bpp layouts and
+         * make CGImageCreate return nil for a 24bpp buffer (verified —
+         * that is why the first app build showed blank results). */
         return CGImage(width: width, height: height, bitsPerComponent: 8,
                        bitsPerPixel: 24, bytesPerRow: width * 3,
                        space: CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue:
-                           CGImageAlphaInfo.noneSkipLast.rawValue),
+                           CGImageAlphaInfo.none.rawValue),
                        provider: provider,
                        decode: nil, shouldInterpolate: false,
                        intent: .defaultIntent)
