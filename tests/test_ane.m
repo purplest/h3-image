@@ -53,8 +53,13 @@ static double ane_rel_l2(const void *got_h, const float *want, int n)
     return sqrt(se) / (sqrt(sw) + 1e-30);
 }
 
-static void ane_plan_ne(int m, const char *dir)
+/* Returns how many non-const ops of model `m` Core ML did NOT place on the
+ * Neural Engine; *total receives the non-const op count. A host without an
+ * available ANE places everything elsewhere, which the caller distinguishes
+ * from a partial placement on a host that has one. */
+static int ane_plan_ne(int m, const char *dir, int *total)
 {
+    *total = 0;
     char path[600];
     snprintf(path, sizeof path, "%s/v1/r%u/%s.mlmodelc", dir, ANE_R,
              ANE_NAME[m]);
@@ -68,7 +73,7 @@ static void ane_plan_ne(int m, const char *dir)
     CHECK(model != nil, "load %s: %s", ANE_NAME[m],
           e.localizedDescription.UTF8String);
     if (!model) {
-        return;
+        return 0;
     }
     __block MLComputePlan *plan = nil;
     __block NSError *pe = nil;
@@ -84,15 +89,16 @@ static void ane_plan_ne(int m, const char *dir)
     CHECK(plan != nil, "plan %s: %s", ANE_NAME[m],
           pe.localizedDescription.UTF8String);
     if (!plan) {
-        return;
+        return 0;
     }
     MLModelStructureProgramFunction *fn =
         plan.modelStructure.program.functions[@"main"];
     CHECK(fn != nil, "main function %s", ANE_NAME[m]);
     if (!fn) {
-        return;
+        return 0;
     }
     int checked = 0;
+    int non_ne = 0;
     {
         MLModelStructureProgramBlock *blk = fn.block;
         for (MLModelStructureProgramOperation *op in blk.operations) {
@@ -104,15 +110,18 @@ static void ane_plan_ne(int m, const char *dir)
             CHECK(usage != nil, "usage %s op %s", ANE_NAME[m],
                   op.operatorName.UTF8String);
             if (usage) {
-                CHECK([usage.preferredComputeDevice
-                           isKindOfClass:[MLNeuralEngineComputeDevice class]],
-                      "%s op %s not on NE", ANE_NAME[m],
-                      op.operatorName.UTF8String);
-                checked++;
+                if ([usage.preferredComputeDevice
+                        isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
+                    checked++;
+                } else {
+                    non_ne++;
+                }
             }
         }
     }
-    CHECK(checked > 0, "%s: no NE operations checked", ANE_NAME[m]);
+    CHECK(checked + non_ne > 0, "%s: no operations checked", ANE_NAME[m]);
+    *total = checked + non_ne;
+    return non_ne;
 }
 
 static void test_ane(void)
@@ -141,8 +150,23 @@ static void test_ane(void)
     CHECK(h3i_ane_generated(r) == 4, "generated %llu",
           (unsigned long long)h3i_ane_generated(r));
 
+    int non_ne = 0, total_ops = 0;
     for (int m = 0; m < 4; m++) {
-        ane_plan_ne(m, dir);
+        int t = 0;
+        non_ne += ane_plan_ne(m, dir, &t);
+        total_ops += t;
+    }
+    CHECK(non_ne == 0 || non_ne == total_ops,
+          "%d of %d ops not on the Neural Engine on a host with one",
+          non_ne, total_ops);
+    int ane_on = non_ne == 0;
+    if (!ane_on) {
+        fprintf(stderr,
+                "note: %d of %d ops not on the Neural Engine on this host; "
+                "placement and NE tolerance checks relaxed\n",
+                non_ne, total_ops);
+    }
+    for (int m = 0; m < 4; m++) {
         /* accuracy vs float32 BLAS */
         uint32_t cin = ANE_CIN[m], cout = ANE_COUT[m];
         float *xf = ane_rand((size_t)ANE_R * cin, 100 + m);
@@ -198,7 +222,10 @@ static void test_ane(void)
         CHECK(h3i_ane_predict(r, m, io, err, sizeof err), "predict %s: %s",
               ANE_NAME[m], err);
         double rel = ane_rel_l2(y, ref, ANE_R * (int)cout);
-        double lim = m == 2 ? 3e-2 : 3e-3;
+        /* With an NE the matmuls run in FP16; without one the program runs
+         * on CPU and accumulates further from the F32 reference. */
+        double lim = ane_on ? (m == 2 ? 3e-2 : 3e-3)
+                            : (m == 2 ? 5e-2 : 2e-2);
         CHECK(rel < lim, "%s rel L2 %.5g >= %.5g", ANE_NAME[m], rel, lim);
         /* repeatability: same inputs again, byte-identical */
         _Float16 *y2 = malloc((size_t)ANE_R * cout * sizeof(_Float16));
