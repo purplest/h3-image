@@ -14,7 +14,9 @@ models. No Python, no runtime dependencies beyond the macOS system frameworks.
   Metal 4 TensorOps int8/BF16 matrix paths on newer Apple GPUs.
 - Optional Neural Engine path (`--neural-engine`): the DiT's four FP16 matrix
   products run on the ANE through Core ML models generated at runtime, with
-  per-operation overflow fallback to the GPU and a runtime profile line.
+  per-operation overflow fallback to the GPU and a runtime profile line;
+  `--neural-split N` additionally runs N% of each matmul's rows on the ANE
+  and the rest concurrently on the GPU.
 - Weights load from the official safetensors shards or from GGUF quantized
   sets, streamed layer-by-layer or resident in memory (`--weights`).
 - The GPU path is deterministic per seed.
@@ -74,6 +76,25 @@ make tools       # build/psnr, build/bench_gpu, build/inspect
    prints device information. `-m DIR` accepts either weight layout and
    `--diffusion-model`, `--text-encoder`, `--vae`, `--tokenizer` override
    single components. `./h3-image -h` lists everything.
+
+## Neural Engine: the ANE + GPU hybrid
+
+The DiT's matrix multiplies can run on the Apple Neural Engine instead of,
+or alongside, the GPU:
+
+- `--neural-engine` puts all four per-block matmuls on the ANE (FP16, with
+  automatic per-op GPU fallback on overflow); the rest of the pipeline
+  stays on the GPU. Models are compiled at runtime and cached.
+- `--neural-split N` runs N% of each matmul's rows on the ANE and the
+  remaining rows concurrently on the GPU; the flag turns the NE path on by
+  itself and runs stay deterministic per seed.
+- The best split is device-dependent: on an M4 Max the GPU-only path wins
+  at bench sizes, while ANE-favouring chips (M1, M3, ...) gain from the
+  split. Measure with `./build/bench_split` and pass the recommended N.
+
+Flag details, examples and the combination matrix are in
+[docs/CLI.md](docs/CLI.md); measurements and verification numbers in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Documentation
 
