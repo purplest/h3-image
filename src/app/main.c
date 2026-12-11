@@ -72,8 +72,9 @@ static void usage(const char *argv0)
 "  --neural-split N       percent of each DiT matmul's rows on the Neural\n"
 "                         Engine, the rest on the GPU concurrently; this\n"
 "                         flag alone enables the NE path (no need to also\n"
-"                         pass --neural-engine); 0 = no split; tune per\n"
-"                         device with build/bench_split\n"
+"                         pass --neural-engine); N = 0..99 (0 = no split)\n"
+"                         or 'auto' to probe at startup and adapt during\n"
+"                         the run; tune manually with build/bench_split\n"
 "\n"
 "Other:\n"
 "  --show                 display the result in the terminal\n"
@@ -279,17 +280,23 @@ int main(int argc, char **argv)
             }
         } else if (strcmp(a, "--neural-split") == 0) {
             NEED_VALUE();
-            char *end = NULL;
-            long long v = strtoll(argv[++i], &end, 10);
-            if (end == NULL || *end != '\0' || v < 0 || v > 99) {
-                fprintf(stderr,
-                        "h3-image: --neural-split must be 0..99\n");
-                return 2;
+            if (strcmp(argv[++i], "auto") == 0) {
+                /* probe at startup (warm-started from cache) and adapt
+                 * the split between steps from measured engine times */
+                o.neural_split = -1;
+            } else {
+                char *end = NULL;
+                long long v = strtoll(argv[i], &end, 10);
+                if (end == NULL || *end != '\0' || v < 0 || v > 99) {
+                    fprintf(stderr,
+                            "h3-image: --neural-split must be 0..99 or auto\n");
+                    return 2;
+                }
+                o.neural_split = (int)v;
             }
-            o.neural_split = (int)v;
             /* implies --neural-engine; set here so the H3I_ANE setup
              * below (which runs after parsing) sees the NE request */
-            if (o.neural_split > 0) {
+            if (o.neural_split != 0) {
                 o.neural = 1;
             }
         } else if (strcmp(a, "--neural-engine") == 0) {
@@ -402,10 +409,14 @@ int main(int argc, char **argv)
                  "%s/Library/Caches/h3-image/neural-engine", home);
         setenv("H3I_ANE", ane, 1);
     }
-    if (o.neural_split > 0) {
+    if (o.neural_split != 0) {
         o.neural = 1;
         char sp[16];
-        snprintf(sp, sizeof sp, "%d", o.neural_split);
+        if (o.neural_split < 0) {
+            snprintf(sp, sizeof sp, "auto");
+        } else {
+            snprintf(sp, sizeof sp, "%d", o.neural_split);
+        }
         setenv("H3I_NEURAL_SPLIT", sp, 1);
     }
 

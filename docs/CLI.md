@@ -23,7 +23,7 @@ compact form. Exit codes: 0 ok, 1 runtime error, 2 bad arguments.
 | `-o, --output FILE` | output PNG (default `h3-image.png`) |
 | `--weights MODE` | `auto`, `resident` or `stream` weight loading (default `auto`: resident when it fits, else streamed) |
 | `--neural-engine` | master switch of the Neural Engine path: runs the DiT matrix multiplies on the ANE (default off: GPU). Needs `HOME` or a preset `H3I_ANE`; individual ops fall back to the GPU on FP16 overflow. `--neural-split` refines this path and turns it on by itself |
-| `--neural-split N` | sub-option of the NE path: percent (0..99) of each DiT matmul's rows computed on the Neural Engine, the remaining rows concurrently on the GPU. Using it turns the NE path on by itself — you do **not** need to pass `--neural-engine` as well; `N=0` means no split. It has no effect at all unless the NE path is active. Default 0. Tune per device with `build/bench_split`; see docs/BENCHMARKS.md |
+| `--neural-split N` | sub-option of the NE path: percent (0..99) of each DiT matmul's rows computed on the Neural Engine, the remaining rows concurrently on the GPU, or `auto` (probe at startup, adapt during the run — see below). Using it turns the NE path on by itself — you do **not** need to pass `--neural-engine` as well; `N=0` means no split. It has no effect at all unless the NE path is active. Default 0. Tune per device with `build/bench_split`; see docs/BENCHMARKS.md |
 | `--show` | display the result in the terminal (kitty/Sixel/IT2 protocol detection) |
 | `--profile` | print the profiling summary (also the §5.8 Neural Engine line) |
 | `-q, --quiet` | no banner, progress or summary |
@@ -112,6 +112,25 @@ The profile line reports the active split:
 h3-image: Neural Engine 11.0 s in predictions, GPU phases 2.2 s; ...
 h3-image: Neural Engine split: 25% of rows on the ANE (128 of 263 rows)
 ```
+
+### `--neural-split auto` — probe at startup, adapt during the run
+
+`auto` starts from 25% of the rows on the ANE (rounded to a 64-row
+multiple), measures the two engines' times per step, and at each step
+boundary moves the ANE row count toward whichever engine was less
+loaded (bounded: at most three switches per run, 1.5x hysteresis so
+timing noise cannot oscillate). The settled row count is cached in
+`<H3I_ANE>/auto-<device>-r<seq>.rows`, so later runs on the same
+device and shape warm-start from it instead of re-adapting. Each
+switch and the settled split are logged, and the profile line carries
+an `(auto)` marker.
+
+Caveat: auto mode is **not byte-deterministic across runs** — the split
+follows measured timings, and step 0 runs before the first adaptation,
+so a cold run can differ from a warm one. For reproducible images (and
+for the test gates) use an explicit N; auto is for picking the best N
+on a new device. On the M4 Max at 512² it converged to 24% in one
+switch, matching `bench_split`'s recommendation.
 
 ### Which combination does what
 

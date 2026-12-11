@@ -95,3 +95,10 @@ test gate passes. Wall time at 512² GGUF: GPU 12 s, NE 28 s, split-25
 25 s — on this machine the GPU still wins outright; the tag exists for
 devices whose ANE:GPU ratio favours the split (M1, M3), tuned per
 device with `bench_split`.
+
+`--neural-split auto` (probe + runtime adaptation, cached per device
+and shape) converged to 24% of rows on the ANE in a single switch at
+512² fox seed 7 — the same neighbourhood `bench_split` recommends —
+and its output lands at 31.78 dB against the GPU-only run (fewer ANE
+rows, less FP16 noise). Auto is not byte-deterministic across runs by
+design; the gates keep using explicit N. See docs/CLI.md.

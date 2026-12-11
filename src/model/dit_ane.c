@@ -8,6 +8,7 @@
 #include "ane/ane.h"
 #include "ane/spec.h"
 #include "app/error.h"
+#include "gpu/metal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -23,6 +24,10 @@
 #define ANE_FLAG_MLP 4u
 #define ANE_EXP_STEP 2
 #define ANE_EXP_MAX 14
+/* auto mode (--neural-split auto): initial fraction before the first
+ * measurement, and the cap on runtime row-count switches per run. */
+#define ANE_AUTO_PCT 25
+#define ANE_AUTO_SWITCHES 3
 
 /* weight-set slots */
 #define ANE_RUN_QKV 0
@@ -54,6 +59,13 @@ struct h3i_ane_ctx {
     uint32_t krows, grows;
     h3i_gpu_tensor *tA, *tB; /* GPU scratch for the GPU-side slices */
     void *host;              /* host scratch for the slice read-backs */
+    /* auto mode: warm-start fraction cache per device+shape, runtime
+     * adaptation counters and the step-boundary timing snapshots */
+    int auto_mode;
+    int switches;
+    double last_ne, last_gpu;
+    char dir[1024];
+    char cache_path[1024];
     double gpu_seconds;
     uint64_t redone;
     int raised;
@@ -73,6 +85,56 @@ static double ane_now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Auto-mode warm-start cache: the row count the previous run settled
+ * on, keyed by device and sequence length in the ANE cache dir. */
+static int ane_read_rows(const char *path)
+{
+    FILE *f = path[0] != '\0' ? fopen(path, "r") : NULL;
+    if (f == NULL) {
+        return 0;
+    }
+    unsigned v = 0;
+    int ok = fscanf(f, "%u", &v) == 1 && v > 0;
+    fclose(f);
+    return ok ? (int)v : 0;
+}
+
+static void ane_write_rows(const char *path, uint32_t rows)
+{
+    FILE *f = path[0] != '\0' ? fopen(path, "w") : NULL;
+    if (f == NULL) {
+        return;
+    }
+    fprintf(f, "%u\n", rows);
+    fclose(f);
+}
+
+/* (Re)allocate the split-mode scratch for the current grows. */
+static int ane_alloc_scratch(h3i_ane_ctx *c, h3i_gpu *gpu)
+{
+    if (c->tA != NULL) {
+        h3i_gpu_tensor_free(c->tA);
+        c->tA = NULL;
+    }
+    if (c->tB != NULL) {
+        h3i_gpu_tensor_free(c->tB);
+        c->tB = NULL;
+    }
+    free(c->host);
+    c->host = NULL;
+    if (c->krows == 0) {
+        return 1;
+    }
+    size_t a = (size_t)c->grows *
+               (H3I_DIT_HIDDEN > DIT_FFN ? H3I_DIT_HIDDEN : DIT_FFN);
+    size_t b = (size_t)c->grows *
+               (3u * DIT_INNER > 2u * DIT_FFN ? 3u * DIT_INNER : 2u * DIT_FFN);
+    c->tA = h3i_gpu_tensor_new_bf16(gpu, a);
+    c->tB = h3i_gpu_tensor_new_bf16(gpu, b);
+    c->host = malloc((b + 1) * 2);
+    return c->tA != NULL && c->tB != NULL && c->host != NULL;
 }
 
 static h3i_gpu_tensor *ane_f16(h3i_gpu *gpu, size_t bytes)
@@ -112,30 +174,56 @@ h3i_ane_ctx *h3i_ane_ctx_create(h3i_dit *d, uint32_t seq, char *error,
         c->exponent[ANE_OVERRIDE[i].b][ANE_OVERRIDE[i].op] =
             ANE_OVERRIDE[i].e;
     }
+    const char *dir = getenv("H3I_ANE");
     const char *split_env = getenv("H3I_NEURAL_SPLIT");
-    c->split_pct = split_env != NULL && *split_env != '\0'
-                       ? atoi(split_env)
-                       : 0;
+    c->auto_mode = split_env != NULL && strcmp(split_env, "auto") == 0;
     uint32_t ane_rows = c->rows;
-    if (c->split_pct > 0) {
-        /* k covers rows [0,k) on the ANE; the GPU takes [k,seq) — the
-         * true sequence length, not the row-aligned ANE count, because
-         * the BF16 activation buffers are sized by seq. */
-        uint32_t k = (c->seq * (uint32_t)c->split_pct / 100 +
-                      H3I_ANE_ROW_ALIGN - 1) /
-                     H3I_ANE_ROW_ALIGN * H3I_ANE_ROW_ALIGN;
-        if (k == 0 || k >= c->seq) {
-            h3i_fail(error, error_size,
-                     "ANE: split %d%% leaves no rows for one engine",
-                     c->split_pct);
-            free(c);
-            return NULL;
+    if (c->auto_mode) {
+        /* Warm start from the previous run's decision, else 25%; the
+         * runtime adaptation refines it from step 1 onwards. */
+        h3i_device_info di;
+        char dev[128] = "unknown";
+        if (h3i_metal_probe(&di, NULL, 0)) {
+            size_t i = 0;
+            for (; di.name[i] != '\0' && i + 1 < sizeof dev; i++) {
+                dev[i] = di.name[i] == ' ' ? '_' : di.name[i];
+            }
+            dev[i] = '\0';
+        }
+        snprintf(c->cache_path, sizeof c->cache_path, "%s/auto-%s-r%u.rows",
+                 dir != NULL ? dir : "", dev, c->seq);
+        int cached = ane_read_rows(c->cache_path);
+        uint32_t k = cached > 0 ? (uint32_t)cached : 0;
+        if (k == 0 || k % H3I_ANE_ROW_ALIGN != 0 || k >= c->seq) {
+            k = (c->seq * ANE_AUTO_PCT / 100 + H3I_ANE_ROW_ALIGN - 1) /
+                H3I_ANE_ROW_ALIGN * H3I_ANE_ROW_ALIGN;
         }
         c->krows = k;
         c->grows = c->seq - k;
+        c->split_pct = (int)(100ULL * k / c->seq + 0.5);
         ane_rows = k;
+    } else if (split_env != NULL && *split_env != '\0') {
+        c->split_pct = atoi(split_env);
+        if (c->split_pct > 0) {
+            /* k covers rows [0,k) on the ANE; the GPU takes [k,seq) —
+             * the true sequence length, not the row-aligned ANE count,
+             * because the BF16 activation buffers are sized by seq. */
+            uint32_t k = (c->seq * (uint32_t)c->split_pct / 100 +
+                          H3I_ANE_ROW_ALIGN - 1) /
+                         H3I_ANE_ROW_ALIGN * H3I_ANE_ROW_ALIGN;
+            if (k == 0 || k >= c->seq) {
+                h3i_fail(error, error_size,
+                         "ANE: split %d%% leaves no rows for one engine",
+                         c->split_pct);
+                free(c);
+                return NULL;
+            }
+            c->krows = k;
+            c->grows = c->seq - k;
+            ane_rows = k;
+        }
     }
-    const char *dir = getenv("H3I_ANE");
+    snprintf(c->dir, sizeof c->dir, "%s", dir != NULL ? dir : "");
     c->runner = h3i_ane_runner_create(dir, ane_rows, error, error_size);
     if (c->runner == NULL) {
         free(c);
@@ -153,20 +241,13 @@ h3i_ane_ctx *h3i_ane_ctx_create(h3i_dit *d, uint32_t seq, char *error,
         (size_t)5376 * 21504 * 2, (size_t)7168 * 5376 * 2,
         (size_t)14336 * 5376 * 2, (size_t)14336 * 5376 * 2,
         (size_t)14336 * 5376 * 2};
-    if (c->split_pct > 0) {
-        size_t a = (size_t)c->grows *
-                   (H3I_DIT_HIDDEN > DIT_FFN ? H3I_DIT_HIDDEN : DIT_FFN);
-        size_t b = (size_t)c->grows *
-                   (3u * DIT_INNER > 2u * DIT_FFN ? 3u * DIT_INNER
-                                                  : 2u * DIT_FFN);
-        c->tA = h3i_gpu_tensor_new_bf16(gpu, a);
-        c->tB = h3i_gpu_tensor_new_bf16(gpu, b);
-        c->host = malloc((b + 1) * 2);
+    if (c->krows > 0 && !ane_alloc_scratch(c, gpu)) {
+        h3i_fail(error, error_size, "ANE: cannot allocate split scratch");
+        h3i_ane_ctx_free(c);
+        return NULL;
     }
     int ok = c->x16 != NULL && c->qkv16 != NULL && c->heads16 != NULL &&
-             c->h16 != NULL && c->y16 != NULL && c->flag != NULL &&
-             (c->split_pct == 0 ||
-              (c->tA != NULL && c->tB != NULL && c->host != NULL));
+             c->h16 != NULL && c->y16 != NULL && c->flag != NULL;
     for (int s = 0; ok && s < 2; s++) {
         for (int i = 0; i < ANE_W_COUNT; i++) {
             c->w16[s][i] = ane_f16(gpu, WBYTES[i]);
@@ -307,6 +388,70 @@ static int ane_slice_mlp_encode(h3i_ane_ctx *c, h3i_dit *d, const void *src,
     return 1;
 }
 
+/* Auto mode, runtime adaptation: at a step boundary compare the
+ * previous step's ANE prediction time against its GPU wait time and
+ * nudge the ANE row count toward whichever engine was less loaded.
+ * Bounded (ANE_AUTO_SWITCHES per run) with 1.5x hysteresis so noise
+ * cannot oscillate it. The new runner is loaded from (or compiled
+ * into) the cache, so a switch costs a cache hit after the first
+ * run at that row count. */
+static int ane_adapt(h3i_ane_ctx *c, h3i_dit *d, unsigned s, char *error,
+                     size_t error_size)
+{
+    if (!c->auto_mode || c->switches >= ANE_AUTO_SWITCHES) {
+        return 1;
+    }
+    double ne = h3i_ane_seconds(c->runner);
+    double gpu = c->gpu_seconds;
+    double d_ne = ne - c->last_ne;
+    double d_gpu = gpu - c->last_gpu;
+    c->last_ne = ne;
+    c->last_gpu = gpu;
+    uint32_t k = c->krows;
+    uint32_t k2 = k;
+    if (d_ne > 1.5 * d_gpu && k > 64) {
+        /* shrink rounds DOWN to the row alignment (rounding up would
+         * make a shrink a no-op and deadlock the controller) */
+        k2 = (k * 3 / 4 / H3I_ANE_ROW_ALIGN) * H3I_ANE_ROW_ALIGN;
+        if (k2 < 64) {
+            k2 = 64;
+        }
+    } else if (d_gpu > 1.5 * d_ne && k + 64 < c->seq) {
+        k2 = (k * 4 / 3 + H3I_ANE_ROW_ALIGN - 1) / H3I_ANE_ROW_ALIGN *
+             H3I_ANE_ROW_ALIGN;
+        if (k2 > c->seq - 64) {
+            k2 = c->seq - 64;
+        }
+    } else {
+        return 1;
+    }
+    if (k2 == k) {
+        return 1;
+    }
+    h3i_ane_runner *next =
+        h3i_ane_runner_create(c->dir, k2, error, error_size);
+    if (next == NULL) {
+        return 0;
+    }
+    h3i_ane_runner_free(c->runner);
+    c->runner = next;
+    /* the new runner's prediction clock starts at zero; rebase the
+     * adaptation baseline or the next delta goes negative */
+    c->last_ne = h3i_ane_seconds(c->runner);
+    c->krows = k2;
+    c->grows = c->seq - k2;
+    if (!ane_alloc_scratch(c, d->gpu)) {
+        h3i_fail(error, error_size, "ANE: auto scratch realloc failed");
+        return 0;
+    }
+    c->switches++;
+    fprintf(stderr,
+            "h3-image: Neural Engine auto: step %u: ANE %.2fs vs GPU %.2fs "
+            "-> %u rows on the ANE (%d%% of %u)\n",
+            s, d_ne, d_gpu, k2, (int)(100ULL * k2 / c->seq + 0.5), c->seq);
+    return 1;
+}
+
 /* submit + wait + time, then reopen a command buffer (SPEC §5.6 WAIT). */
 static int ane_wait(h3i_ane_ctx *c, h3i_dit *d, char *error,
                     size_t error_size)
@@ -369,6 +514,11 @@ int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
     int set = (int)(b & 1u);
     int *e = c->exponent[b];
     int prefetch = (b + 1 < H3I_DIT_BLOCKS);
+    /* Auto mode: at each step boundary, adapt the row split from the
+     * previous step's engine timings (no-op unless --neural-split auto). */
+    if (b == 0 && s > 0 && !ane_adapt(c, d, s, error, error_size)) {
+        return 0;
+    }
     if (!h3i_gpu_has_command(gpu) && !h3i_gpu_begin(gpu)) {
         h3i_fail(error, error_size, "ANE: begin: %s",
                  h3i_gpu_error(gpu));
@@ -695,11 +845,15 @@ void h3i_ane_profile(const h3i_ane_ctx *c)
             h3i_ane_seconds(c->runner), c->gpu_seconds,
             (unsigned long long)c->redone, c->raised, c->moved,
             (unsigned long long)h3i_ane_copies(c->runner));
-    if (c->split_pct > 0) {
+    if (c->krows > 0) {
         fprintf(stderr,
                 "h3-image: Neural Engine split: %d%% of rows on the ANE "
-                "(%u of %u rows)\n",
-                c->split_pct, c->krows, c->seq);
+                "(%u of %u rows)%s\n",
+                (int)(100ULL * c->krows / c->seq + 0.5), c->krows, c->seq,
+                c->auto_mode ? " (auto)" : "");
+    }
+    if (c->auto_mode && c->krows > 0) {
+        ane_write_rows(c->cache_path, c->krows);
     }
     static const char *const OPNAME[3] = {"QKV", "attention output", "MLP"};
     for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {

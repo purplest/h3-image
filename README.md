@@ -87,7 +87,9 @@ or alongside, the GPU:
   stays on the GPU. Models are compiled at runtime and cached.
 - `--neural-split N` runs N% of each matmul's rows on the ANE and the
   remaining rows concurrently on the GPU; the flag turns the NE path on by
-  itself and runs stay deterministic per seed.
+  itself and runs stay deterministic per seed. `--neural-split auto`
+  probes at startup and adapts the split during the run (cached per
+  device; not byte-deterministic — see docs/CLI.md).
 - The best split is device-dependent: on an M4 Max the GPU-only path wins
   at bench sizes, while ANE-favouring chips (M1, M3, ...) gain from the
   split. Measure with `./build/bench_split` and pass the recommended N.
