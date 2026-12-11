@@ -124,8 +124,9 @@ struct progress_state {
     int step, steps;
 };
 
-static void progress_cb(const char *phase, int completed, int total,
-                        void *opaque)
+/* Never cancels: the CLI runs to completion (return 0 = continue). */
+static int progress_cb(const char *phase, int completed, int total,
+                       void *opaque)
 {
     struct progress_state *state = (struct progress_state *)opaque;
     char line[160];
@@ -133,7 +134,7 @@ static void progress_cb(const char *phase, int completed, int total,
         state->step = completed;
         state->steps = total;
         if (completed != total) {
-            return;
+            return 0;
         }
         snprintf(line, sizeof line, "denoise: %d/%d steps", state->step,
                  state->steps);
@@ -148,6 +149,7 @@ static void progress_cb(const char *phase, int completed, int total,
     if (completed == total && strcmp(phase, "denoise block") != 0) {
         fputc('\n', stderr);
     }
+    return 0;
 }
 
 static int parse_int_option(const char *text, long long low, long long high,

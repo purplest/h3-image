@@ -76,7 +76,11 @@ static void te_progress(int completed_layers, int total, void *opaque)
 {
     te_progress_box *box = (te_progress_box *)opaque;
     if (box->callback != NULL) {
-        box->callback("encode prompt", completed_layers, total, box->opaque);
+        /* The text encoder cannot be interrupted mid-call; a cancel
+         * request here takes effect at the next checkpoint (DiT load or
+         * denoise block), so the return value is deliberately ignored. */
+        (void)box->callback("encode prompt", completed_layers, total,
+                            box->opaque);
     }
 }
 
@@ -632,8 +636,11 @@ int h3i_generate(const h3i_gen_request *request, h3i_gen_result *result,
 
     /* ---- V: VAE decoder + 8-bit conversion + resize (§2.1) ---- */
     stage_start = h3i_now();
-    if (request->progress != NULL) {
-        request->progress("decode image", 0, 1, request->progress_opaque);
+    if (request->progress != NULL &&
+        request->progress("decode image", 0, 1,
+                          request->progress_opaque) != 0) {
+        h3i_fail(error, error_size, "cancelled");
+        goto done;
     }
     if (!h3i_source_add(&vae_source, request->paths->vae, error,
                         error_size)) {

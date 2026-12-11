@@ -4,6 +4,8 @@
 #
 #   make            → h3-image + build/h3i_shaders.metal
 #   make lib        → build/libh3image.a + build/h3i_shaders.metal (no CLI yet)
+#   make app-lib    → build/app/ staged for the macOS app (lib + shaders +
+#                     public headers + module.modulemap; PLAN-macos-app.md)
 #   make test       → every build/test_* (stop at first failure), then tests/test_cli.sh
 #   make test-quick → layout weights stream gpu_ops handoff ane + cli
 #   make check-images
@@ -40,13 +42,30 @@ TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 # SPEC §6.5 quick suite (the full gate is `make test`).
 QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
-.PHONY: all lib test test-quick check-images bench tools clean tests-build
+.PHONY: all lib app-lib test test-quick check-images bench tools clean tests-build
 
 all: h3-image build/h3i_shaders.metal
 
 # Library + shaders only: lets tests build and run before src/app/main.c
 # (the CLI) exists — SPEC §1.7 build order step 8.
 lib: build/libh3image.a build/h3i_shaders.metal
+
+# Stage everything the macOS app target needs (PLAN-macos-app.md phase 1):
+# the static library, the shader bundle, the public header tree (consumed
+# with HEADER_SEARCH_PATHS = build/app/include; quoted includes inside the
+# headers are rooted there) and a module map for Swift import.
+app-lib: build/libh3image.a build/h3i_shaders.metal
+	@rm -rf build/app
+	@mkdir -p build/app/include/app build/app/include/gpu
+	cp build/libh3image.a build/app/libh3image.a
+	cp build/h3i_shaders.metal build/app/h3i_shaders.metal
+	cp src/h3i.h build/app/include/h3i.h
+	cp src/app/api.h src/app/pipeline.h src/app/paths.h src/app/progress.h \
+	   build/app/include/app/
+	cp src/gpu/gpu.h build/app/include/gpu/gpu.h
+	@printf 'module h3image {\n    umbrella "include"\n    export *\n}\n' \
+	    > build/app/module.modulemap
+	@echo "staged build/app/ (libh3image.a + h3i_shaders.metal + include/ + module.modulemap)"
 
 build/%.c.o: %.c
 	@mkdir -p $(dir $@)

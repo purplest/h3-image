@@ -486,7 +486,10 @@ h3i_dit *h3i_dit_load(h3i_gpu *gpu, const h3i_source *source,
         names[b * 4u + 3u] = name_buf[b][3];
     }
     if (d->progress && !resident) {
-        d->progress("load DiT blocks", 0, 1, d->progress_opaque);
+        if (d->progress("load DiT blocks", 0, 1, d->progress_opaque) != 0) {
+            h3i_fail(error, error_size, "DiT load: cancelled");
+            goto fail;
+        }
     }
     d->stream = h3i_stream_create(gpu, source, names, H3I_DIT_BLOCKS, 4,
                                   resident, 1, error, error_size);
@@ -806,7 +809,11 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
 
     /* ---- text refinement, once per request (SPEC §3.8) ---- */
     if (d->progress) {
-        d->progress("refine text", 0, 1, d->progress_opaque);
+        if (d->progress("refine text", 0, 1, d->progress_opaque) != 0) {
+            h3i_fail(error, error_size, "DiT denoise: cancelled");
+            ok = 0;
+            goto done;
+        }
     }
     text = h3i_gpu_tensor_from_bf16(d->gpu, text_bf16, T * DIT_TEXT_DIM);
     if (text == NULL) {
@@ -934,9 +941,14 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
                 H3I_DIT_HIDDEN),
             "patch projection");
         for (unsigned b = 0; b < H3I_DIT_BLOCKS && ok; b++) {
-            if (d->progress) {
+            if (d->progress &&
                 d->progress("denoise block", (int)b + 1,
-                            (int)H3I_DIT_BLOCKS, d->progress_opaque);
+                            (int)H3I_DIT_BLOCKS, d->progress_opaque) != 0) {
+                h3i_fail(error, error_size,
+                         "DiT denoise: cancelled at step %d block %d",
+                         s + 1, (int)b + 1);
+                ok = 0;
+                break;
             }
             if (d->maps_host != NULL &&
                 !h3i_gpu_tensor_write_u32(d->row_maps[s],
@@ -1161,9 +1173,12 @@ int h3i_dit_denoise(h3i_dit *d, const uint16_t *text_bf16, float *image_rows,
             break;
         }
         s++;
-        if (d->progress != NULL) {
+        if (d->progress != NULL &&
             d->progress("denoise step", s + 1, H3I_STEPS,
-                        d->progress_opaque);
+                        d->progress_opaque) != 0) {
+            h3i_fail(error, error_size, "DiT denoise: cancelled");
+            ok = 0;
+            break;
         }
     }
 

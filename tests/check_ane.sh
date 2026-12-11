@@ -42,4 +42,15 @@ if ! grep -q "Neural Engine" "$WORK/ne.log"; then
     echo "FAIL: NE profile line missing"
     exit 1
 fi
+# In-process repeat gate (PLAN-macos-app.md phase 1): two NE generations
+# in ONE process must agree byte-for-byte (the runner keeps one live
+# model set per process). Skipped when the test binary is not built.
+if [ -x build/test_repeat ]; then
+    if ! H3I_REPEAT_ANE=1 H3I_MODEL_DIR="$MODEL" ./build/test_repeat; then
+        echo "FAIL: in-process NE repeat"
+        exit 1
+    fi
+else
+    echo "note: build/test_repeat absent, skipping in-process NE repeat"
+fi
 echo "ok: NE deterministic, PSNR $db dB vs GPU"

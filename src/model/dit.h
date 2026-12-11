@@ -11,8 +11,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*h3i_dit_progress)(const char *phase, int completed, int total,
-                                 void *opaque);
+/* Same cancellation contract as h3i_progress (app/progress.h): the
+ * callback returns nonzero to cancel, checked at phase and block/step
+ * boundaries. */
+typedef int (*h3i_dit_progress)(const char *phase, int completed, int total,
+                                void *opaque);
 
 typedef struct h3i_dit h3i_dit;
 
