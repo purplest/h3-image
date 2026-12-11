@@ -30,14 +30,15 @@ LIB_C_SRCS := $(filter-out src/app/main.c,$(C_SRCS))
 LIB_OBJS := $(patsubst %,build/%.o,$(LIB_C_SRCS) $(M_SRCS))
 MAIN_OBJ := build/src/app/main.c.o
 
-TEST_SRCS := $(wildcard tests/test_*.c)
-TEST_BINS := $(patsubst tests/%.c,build/%,$(TEST_SRCS))
+TEST_C_BINS := $(patsubst tests/%.c,build/%,$(wildcard tests/test_*.c))
+TEST_M_BINS := $(patsubst tests/%.m,build/%,$(wildcard tests/test_*.m))
+TEST_BINS := $(TEST_C_BINS) $(TEST_M_BINS)
 TOOL_SRCS := $(wildcard tools/*.c)
 TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 
 # SPEC §6.5 quick suite (the remaining tests arrive with their build-order step).
 # test_ane joins the quick suite with the Neural Engine path (step 11).
-QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff
+QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
 .PHONY: all lib test test-quick check-images tools clean tests-build
 
@@ -74,7 +75,14 @@ build/tests/%.c.o: tests/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(TEST_BINS): build/test_%: build/tests/test_%.c.o build/libh3image.a
+build/tests/%.m.o: tests/%.m
+	@mkdir -p $(dir $@)
+	$(CC) $(OBJCFLAGS) -c $< -o $@
+
+$(TEST_C_BINS): build/test_%: build/tests/test_%.c.o build/libh3image.a
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(TEST_M_BINS): build/test_%: build/tests/test_%.m.o build/libh3image.a
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # ggml oracle (A1): compiled with contraction FAST so `dl*q - ml` fuses
