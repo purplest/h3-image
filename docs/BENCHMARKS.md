@@ -78,11 +78,18 @@ Findings:
   stronger, so the best fraction there will differ. Run `bench_split`
   on each device to pick its number; the tool prints the recommendation.
 
-Status: the split is measured but **not** wired into the pipeline. The
-planned interface is a `--neural-split N` tag (percent of rows on the
-ANE, default 0 = today's behaviour), implemented in stages: (1) row-range
-GPU matmul helpers for the FP16-intermediate ops (mlpin/down need
-boundary conversions the qkv/out ops don't), (2) split wiring in
-`dit_ane.c` with the §5.6 WAIT points extended to two engines, (3) gates
-and docs. End-to-end gain is bounded by the matmuls' share of block
-time, so the tag ships default-off and per-device-tuned.
+Status: implemented and wired in as `--neural-split N` (percent of rows
+on the ANE; default 0 = the old behaviour exactly). Per op, the GPU
+suffix is encoded and committed ahead of the ANE prediction so the two
+engines overlap, then joined at the §5.6 WAIT before the suffix is read
+back into the BF16 output buffer; the ANE keeps the row prefix.
+
+Verified on the M4 Max (512² fox seed 7, GGUF weights): split runs are
+deterministic across processes, produce 0 overflow redos, and land at
+28.86 dB against the GPU-only run where pure NE lands at 28.41 dB — at
+or above the NE noise floor, as expected with fewer ANE rows. The A13
+gate (official weights, NE only) is unchanged at 31.96 dB and the full
+test gate passes. Wall time at 512² GGUF: GPU 12 s, NE 28 s, split-25
+25 s — on this machine the GPU still wins outright; the tag exists for
+devices whose ANE:GPU ratio favours the split (M1, M3), tuned per
+device with `bench_split`.

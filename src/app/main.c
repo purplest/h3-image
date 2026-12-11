@@ -40,6 +40,7 @@ struct options {
     const char *output;
     int weights_mode;
     int show, profile, quiet, info, neural;
+    int neural_split;
 };
 
 static void usage(const char *argv0)
@@ -68,6 +69,10 @@ static void usage(const char *argv0)
 "  -o, --output FILE      output PNG (default h3-image.png)\n"
 "  --weights MODE         auto, resident, or stream (default auto)\n"
 "  --neural-engine        run DiT matrix multiplies on the Neural Engine\n"
+"  --neural-split N       percent of those matmuls' rows on the Neural\n"
+"                         Engine, the rest on the GPU concurrently\n"
+"                         (implies --neural-engine; default 0 = all rows\n"
+"                         on the NE; tune per device with build/bench_split)\n"
 "\n"
 "Other:\n"
 "  --show                 display the result in the terminal\n"
@@ -271,6 +276,16 @@ int main(int argc, char **argv)
                                 "resident, or stream\n");
                 return 2;
             }
+        } else if (strcmp(a, "--neural-split") == 0) {
+            NEED_VALUE();
+            char *end = NULL;
+            long long v = strtoll(argv[++i], &end, 10);
+            if (end == NULL || *end != '\0' || v < 0 || v > 99) {
+                fprintf(stderr,
+                        "h3-image: --neural-split must be 0..99\n");
+                return 2;
+            }
+            o.neural_split = (int)v;
         } else if (strcmp(a, "--neural-engine") == 0) {
             o.neural = 1;
         } else if (strcmp(a, "--show") == 0) {
@@ -380,6 +395,12 @@ int main(int argc, char **argv)
         snprintf(ane, sizeof ane,
                  "%s/Library/Caches/h3-image/neural-engine", home);
         setenv("H3I_ANE", ane, 1);
+    }
+    if (o.neural_split > 0) {
+        o.neural = 1;
+        char sp[16];
+        snprintf(sp, sizeof sp, "%d", o.neural_split);
+        setenv("H3I_NEURAL_SPLIT", sp, 1);
     }
 
     h3i_canvas canvas;

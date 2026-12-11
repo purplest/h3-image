@@ -6,6 +6,7 @@
 #include "model/dit_ane.h"
 
 #include "ane/ane.h"
+#include "ane/spec.h"
 #include "app/error.h"
 
 #include <math.h>
@@ -46,6 +47,13 @@ struct h3i_ane_ctx {
     int w16_up_exp[2];
     h3i_gpu_tensor *x16, *qkv16, *heads16, *h16, *y16;
     h3i_gpu_tensor *flag;
+    /* Row split (H3I_NEURAL_SPLIT): krows of every matmul run on the ANE,
+     * the grows-row GPU suffix runs on the GPU and is committed ahead of
+     * the ANE prediction so the two engines overlap. 0 = off. */
+    int split_pct;
+    uint32_t krows, grows;
+    h3i_gpu_tensor *tA, *tB; /* GPU scratch for the GPU-side slices */
+    void *host;              /* host scratch for the slice read-backs */
     double gpu_seconds;
     uint64_t redone;
     int raised;
@@ -104,8 +112,31 @@ h3i_ane_ctx *h3i_ane_ctx_create(h3i_dit *d, uint32_t seq, char *error,
         c->exponent[ANE_OVERRIDE[i].b][ANE_OVERRIDE[i].op] =
             ANE_OVERRIDE[i].e;
     }
+    const char *split_env = getenv("H3I_NEURAL_SPLIT");
+    c->split_pct = split_env != NULL && *split_env != '\0'
+                       ? atoi(split_env)
+                       : 0;
+    uint32_t ane_rows = c->rows;
+    if (c->split_pct > 0) {
+        /* k covers rows [0,k) on the ANE; the GPU takes [k,seq) — the
+         * true sequence length, not the row-aligned ANE count, because
+         * the BF16 activation buffers are sized by seq. */
+        uint32_t k = (c->seq * (uint32_t)c->split_pct / 100 +
+                      H3I_ANE_ROW_ALIGN - 1) /
+                     H3I_ANE_ROW_ALIGN * H3I_ANE_ROW_ALIGN;
+        if (k == 0 || k >= c->seq) {
+            h3i_fail(error, error_size,
+                     "ANE: split %d%% leaves no rows for one engine",
+                     c->split_pct);
+            free(c);
+            return NULL;
+        }
+        c->krows = k;
+        c->grows = c->seq - k;
+        ane_rows = k;
+    }
     const char *dir = getenv("H3I_ANE");
-    c->runner = h3i_ane_runner_create(dir, c->rows, error, error_size);
+    c->runner = h3i_ane_runner_create(dir, ane_rows, error, error_size);
     if (c->runner == NULL) {
         free(c);
         return NULL;
@@ -122,8 +153,20 @@ h3i_ane_ctx *h3i_ane_ctx_create(h3i_dit *d, uint32_t seq, char *error,
         (size_t)5376 * 21504 * 2, (size_t)7168 * 5376 * 2,
         (size_t)14336 * 5376 * 2, (size_t)14336 * 5376 * 2,
         (size_t)14336 * 5376 * 2};
+    if (c->split_pct > 0) {
+        size_t a = (size_t)c->grows *
+                   (H3I_DIT_HIDDEN > DIT_FFN ? H3I_DIT_HIDDEN : DIT_FFN);
+        size_t b = (size_t)c->grows *
+                   (3u * DIT_INNER > 2u * DIT_FFN ? 3u * DIT_INNER
+                                                  : 2u * DIT_FFN);
+        c->tA = h3i_gpu_tensor_new_bf16(gpu, a);
+        c->tB = h3i_gpu_tensor_new_bf16(gpu, b);
+        c->host = malloc((b + 1) * 2);
+    }
     int ok = c->x16 != NULL && c->qkv16 != NULL && c->heads16 != NULL &&
-             c->h16 != NULL && c->y16 != NULL && c->flag != NULL;
+             c->h16 != NULL && c->y16 != NULL && c->flag != NULL &&
+             (c->split_pct == 0 ||
+              (c->tA != NULL && c->tB != NULL && c->host != NULL));
     for (int s = 0; ok && s < 2; s++) {
         for (int i = 0; i < ANE_W_COUNT; i++) {
             c->w16[s][i] = ane_f16(gpu, WBYTES[i]);
@@ -146,8 +189,10 @@ void h3i_ane_ctx_free(h3i_ane_ctx *ctx)
         return;
     }
     h3i_ane_runner_free(ctx->runner);
-    h3i_gpu_tensor *own[] = {
-        ctx->x16, ctx->qkv16, ctx->heads16, ctx->h16, ctx->y16, ctx->flag};
+    free(ctx->host);
+    h3i_gpu_tensor *own[] = {ctx->x16,   ctx->qkv16,  ctx->heads16,
+                             ctx->h16,   ctx->y16,    ctx->flag,
+                             ctx->tA,    ctx->tB,     NULL};
     for (size_t i = 0; i < sizeof own / sizeof *own; i++) {
         if (own[i] != NULL) {
             h3i_gpu_tensor_free(own[i]);
@@ -192,6 +237,73 @@ static int ane_layout(h3i_ane_ctx *c, h3i_dit *d, unsigned b,
         return 0;
     }
     c->w16_block[set] = (int)b;
+    return 1;
+}
+
+/* Split mode, GPU half of one linear op, encode half: upload the input
+ * slice into tA and matmul it into tB inside the current command buffer;
+ * the caller commits it so it runs while the ANE predicts the prefix. */
+static int ane_slice_encode(h3i_ane_ctx *c, h3i_dit *d, const void *src,
+                            uint32_t in_cols, h3i_gpu_tensor *wt,
+                            uint32_t out_cols, char *error,
+                            size_t error_size)
+{
+    h3i_gpu *gpu = d->gpu;
+    if (!h3i_gpu_tensor_write_bf16_range(
+            c->tA, 0, src, (size_t)c->grows * in_cols)) {
+        h3i_fail(error, error_size, "ANE: split slice upload");
+        return 0;
+    }
+    if (!h3i_gpu_linear_bf16(gpu, c->tB, c->tA, wt, NULL, c->grows, in_cols,
+                             out_cols)) {
+        h3i_fail(error, error_size, "ANE: split slice linear: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
+    return 1;
+}
+
+/* Split mode, GPU half, finish half: run after the WAIT that joins the
+ * committed slice — read tB back and write it into the BF16 output's row
+ * suffix (the ANE wrote the prefix). */
+static int ane_slice_finish(h3i_ane_ctx *c, h3i_dit *d, uint32_t out_cols,
+                            h3i_gpu_tensor *dst, uint32_t dst_row_off,
+                            char *error, size_t error_size)
+{
+    (void)d;
+    if (!h3i_gpu_tensor_read_bf16(c->tB, c->host,
+                                  (size_t)c->grows * out_cols)) {
+        h3i_fail(error, error_size, "ANE: split slice read-back");
+        return 0;
+    }
+    if (!h3i_gpu_tensor_write_bf16_range(
+            dst, (size_t)dst_row_off * out_cols, c->host,
+            (size_t)c->grows * out_cols)) {
+        h3i_fail(error, error_size, "ANE: split slice write-out");
+        return 0;
+    }
+    return 1;
+}
+
+/* Split mode, GPU half of the MLP op (fc1, swiglu, down): tA carries the
+ * input slice and then the activated rows; the down result lands in tB
+ * for ane_slice_finish. */
+static int ane_slice_mlp_encode(h3i_ane_ctx *c, h3i_dit *d, const void *src,
+                                h3i_gpu_tensor *w2, h3i_gpu_tensor *w3,
+                                char *error, size_t error_size)
+{
+    h3i_gpu *gpu = d->gpu;
+    if (!h3i_gpu_tensor_write_bf16_range(
+            c->tA, 0, src, (size_t)c->grows * H3I_DIT_HIDDEN) ||
+        !h3i_gpu_linear_bf16(gpu, c->tB, c->tA, w2, NULL, c->grows,
+                             H3I_DIT_HIDDEN, 2u * DIT_FFN) ||
+        !h3i_gpu_swiglu_bf16(gpu, c->tA, c->tB, c->grows, DIT_FFN) ||
+        !h3i_gpu_linear_bf16(gpu, c->tB, c->tA, w3, NULL, c->grows, DIT_FFN,
+                             H3I_DIT_HIDDEN)) {
+        h3i_fail(error, error_size, "ANE: split gpu mlp: %s",
+                 h3i_gpu_error(gpu));
+        return 0;
+    }
     return 1;
 }
 
@@ -313,12 +425,33 @@ int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
         io[0] = h3i_gpu_tensor_contents(c->x16);
         io[1] = h3i_gpu_tensor_contents(c->w16[set][ANE_W_QKV]);
         io[2] = h3i_gpu_tensor_contents(c->qkv16);
+        size_t qkv_rows = seq;
+        if (c->split_pct > 0) {
+            qkv_rows = c->krows;
+            if (!ane_slice_encode(
+                    c, d,
+                    (const char *)h3i_gpu_tensor_contents(d->mod_att) +
+                        (size_t)c->krows * H3I_DIT_HIDDEN * 2,
+                    H3I_DIT_HIDDEN, w[0], 3u * DIT_INNER, error,
+                    error_size) ||
+                !h3i_gpu_commit(gpu)) {
+                return 0;
+            }
+            /* the ANE model takes the row prefix [0,k); the GPU slice
+             * covers the suffix [k,seq) and is joined below */
+        }
         if (!h3i_ane_predict(c->runner, ANE_RUN_QKV, io, error,
                              error_size)) {
             return 0;
         }
+        if (c->split_pct > 0 &&
+            (!ane_wait(c, d, error, error_size) ||
+             !ane_slice_finish(c, d, 3u * DIT_INNER, d->qkv, c->krows,
+                               error, error_size))) {
+            return 0;
+        }
         if (!h3i_gpu_f16_to_bf16_checked(
-                gpu, d->qkv, c->qkv16, (size_t)seq * 3u * DIT_INNER,
+                gpu, d->qkv, c->qkv16, qkv_rows * 3u * DIT_INNER,
                 ldexpf(1.0f, e[ANE_OP_QKV]), c->flag, ANE_FLAG_QKV)) {
             h3i_fail(error, error_size, "ANE: qkv back: %s",
                      h3i_gpu_error(gpu));
@@ -395,12 +528,30 @@ int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
         io[0] = h3i_gpu_tensor_contents(c->heads16);
         io[1] = h3i_gpu_tensor_contents(c->w16[set][ANE_W_OUT]);
         io[2] = h3i_gpu_tensor_contents(c->y16);
+        size_t out_rows = seq;
+        if (c->split_pct > 0) {
+            out_rows = c->krows;
+            if (!ane_slice_encode(
+                    c, d,
+                    (const char *)h3i_gpu_tensor_contents(d->attn) +
+                        (size_t)c->krows * DIT_INNER * 2,
+                    DIT_INNER, w[1], H3I_DIT_HIDDEN, error, error_size) ||
+                !h3i_gpu_commit(gpu)) {
+                return 0;
+            }
+        }
         if (!h3i_ane_predict(c->runner, ANE_RUN_OUT, io, error,
                              error_size)) {
             return 0;
         }
+        if (c->split_pct > 0 &&
+            (!ane_wait(c, d, error, error_size) ||
+             !ane_slice_finish(c, d, H3I_DIT_HIDDEN, d->branch, c->krows,
+                               error, error_size))) {
+            return 0;
+        }
         if (!h3i_gpu_f16_to_bf16_checked(
-                gpu, d->branch, c->y16, (size_t)seq * H3I_DIT_HIDDEN,
+                gpu, d->branch, c->y16, out_rows * H3I_DIT_HIDDEN,
                 ldexpf(1.0f, e[ANE_OP_OUT]), c->flag, ANE_FLAG_OUT)) {
             h3i_fail(error, error_size, "ANE: out back: %s",
                      h3i_gpu_error(gpu));
@@ -461,15 +612,33 @@ int h3i_ane_block(h3i_ane_ctx *c, h3i_dit *d, unsigned b, unsigned s,
             h3i_gpu_tensor_contents(c->h16),
             h3i_gpu_tensor_contents(c->w16[set][ANE_W_DOWN]),
             h3i_gpu_tensor_contents(c->y16)};
+        size_t mlp_rows = seq;
+        if (c->split_pct > 0) {
+            mlp_rows = c->krows;
+            if (!ane_slice_mlp_encode(
+                    c, d,
+                    (const char *)h3i_gpu_tensor_contents(d->mod_mlp) +
+                        (size_t)c->krows * H3I_DIT_HIDDEN * 2,
+                    w[2], w[3], error, error_size) ||
+                !h3i_gpu_commit(gpu)) {
+                return 0;
+            }
+        }
         if (!h3i_ane_predict(c->runner, ANE_RUN_MLPIN, io_mlp, error,
                              error_size) ||
             !h3i_ane_predict(c->runner, ANE_RUN_DOWN, io_down, error,
                              error_size)) {
             return 0;
         }
+        if (c->split_pct > 0 &&
+            (!ane_wait(c, d, error, error_size) ||
+             !ane_slice_finish(c, d, H3I_DIT_HIDDEN, d->mlp_out, c->krows,
+                               error, error_size))) {
+            return 0;
+        }
         float scale = ldexpf(1.0f, c->w16_up_exp[set]);
         if (!h3i_gpu_f16_to_bf16_checked(
-                gpu, d->mlp_out, c->y16, (size_t)seq * H3I_DIT_HIDDEN,
+                gpu, d->mlp_out, c->y16, mlp_rows * H3I_DIT_HIDDEN,
                 scale, c->flag, ANE_FLAG_MLP)) {
             h3i_fail(error, error_size, "ANE: mlp back: %s",
                      h3i_gpu_error(gpu));
@@ -526,6 +695,12 @@ void h3i_ane_profile(const h3i_ane_ctx *c)
             h3i_ane_seconds(c->runner), c->gpu_seconds,
             (unsigned long long)c->redone, c->raised, c->moved,
             (unsigned long long)h3i_ane_copies(c->runner));
+    if (c->split_pct > 0) {
+        fprintf(stderr,
+                "h3-image: Neural Engine split: %d%% of rows on the ANE "
+                "(%u of %u rows)\n",
+                c->split_pct, c->krows, c->seq);
+    }
     static const char *const OPNAME[3] = {"QKV", "attention output", "MLP"};
     for (unsigned b = 0; b < H3I_DIT_BLOCKS; b++) {
         for (int o = 0; o < 3; o++) {

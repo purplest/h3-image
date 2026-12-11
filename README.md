@@ -67,7 +67,9 @@ make tools       # build/psnr, build/bench_gpu, build/inspect
    seed (the GPU path is deterministic per seed); `--weights
    resident|stream` trades memory against SSD traffic; `--neural-engine`
    moves the DiT matrix multiplies onto the ANE; `--show` displays the
-   result in the terminal; `--profile` prints a timing summary; `--info`
+   result in the terminal; `--profile` prints a timing summary;
+   `--neural-split N` splits each matmul's rows between the ANE and the
+   GPU (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)); `--info`
    prints device information. `-m DIR` accepts either weight layout and
    `--diffusion-model`, `--text-encoder`, `--vae`, `--tokenizer` override
    single components. `./h3-image -h` lists everything.
