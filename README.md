@@ -1,5 +1,7 @@
 # h3-image
 
+[![CI](https://github.com/purplest/h3-image/actions/workflows/ci.yml/badge.svg)](https://github.com/purplest/h3-image/actions/workflows/ci.yml)
+
 MiniMax-H3-Image inference on Apple Silicon: a from-scratch C / Objective-C /
 Metal / CoreML implementation of the H3-Image text-to-image and image-editing
 models. No Python, no runtime dependencies beyond the macOS system frameworks.
