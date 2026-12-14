@@ -20,6 +20,9 @@ models. No Python, no runtime dependencies beyond the macOS system frameworks.
 - Weights load from the official safetensors shards or from GGUF quantized
   sets, streamed layer-by-layer or resident in memory (`--weights`).
 - The GPU path is deterministic per seed.
+- A native macOS app (`app/`, Swift) for end users: in-app weights
+  download, drag-and-drop editing, gallery — `make app`; the engine stays
+  a pure C/ObjC/Metal library for developers (see below).
 
 ## Two ways to use it
 

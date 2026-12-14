@@ -4,6 +4,10 @@
 flag and environment reference. `./h3-image -h` prints the same table in
 compact form. Exit codes: 0 ok, 1 runtime error, 2 bad arguments.
 
+This page covers the CLI only. To embed the engine as a library in your own
+C / Objective-C / Swift program, use the public facade instead — see
+[Integrating the engine](INTEGRATION.md).
+
 ## Flags
 
 | Flag | Meaning |
