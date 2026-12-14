@@ -43,7 +43,7 @@ TOOL_BINS := $(patsubst tools/%.c,build/%,$(TOOL_SRCS))
 # SPEC §6.5 quick suite (the full gate is `make test`).
 QUICK_TESTS := test_layout test_weights test_stream test_gpu_ops test_handoff test_ane
 
-.PHONY: all lib app-lib app test test-quick check-images bench tools clean tests-build
+.PHONY: all lib app-lib app headers test test-quick check-images bench tools clean tests-build
 
 all: h3-image build/h3i_shaders.metal
 
@@ -95,6 +95,17 @@ app-lib: build/appobj/libh3image.a build/h3i_shaders.metal
 #   build/H3Image.app/Contents/MacOS/H3Image --selftest
 app:
 	./app/build.sh
+
+# Stage the public integration headers (the docs/INTEGRATION.md
+# contract) into a stable build/include/ tree for library consumers.
+headers:
+	@rm -rf build/include
+	@mkdir -p build/include/app build/include/gpu
+	cp src/h3i.h build/include/
+	cp src/app/api.h src/app/pipeline.h src/app/paths.h src/app/progress.h \
+	   build/include/app/
+	cp src/gpu/gpu.h build/include/gpu/
+	@echo "staged build/include/ (public headers: app/api.h + deps)"
 
 build/%.c.o: %.c
 	@mkdir -p $(dir $@)

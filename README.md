@@ -21,6 +21,26 @@ models. No Python, no runtime dependencies beyond the macOS system frameworks.
   sets, streamed layer-by-layer or resident in memory (`--weights`).
 - The GPU path is deterministic per seed.
 
+## Two ways to use it
+
+**Users — the macOS app.** `app/` is a native SwiftUI client: in-app
+weights download, drag-and-drop image editing, a gallery, and no terminal
+or build flags to touch.
+
+```
+make app         # → build/H3Image.app
+```
+
+(Signed, notarized releases land with the distribution phase; until then
+build it yourself — the built app runs standalone.)
+
+**Developers — the engine.** The `h3-image` CLI (below), or link
+`libh3image.a` into your own C / Objective-C / Swift program. The engine
+is pure C / ObjC / Metal with no Swift anywhere in its build graph; its
+public integration surface is `src/app/api.h` — see
+[docs/INTEGRATION.md](docs/INTEGRATION.md). The macOS app is a separate
+Swift client that consumes exactly that facade and nothing else.
+
 ## Requirements
 
 - Apple Silicon Mac running macOS (Metal 4 TensorOps paths need a newer OS).
@@ -34,13 +54,15 @@ models. No Python, no runtime dependencies beyond the macOS system frameworks.
 ```
 make             # ./h3-image + build/h3i_shaders.metal
 make lib         # library and shaders only
+make app         # build/H3Image.app (the macOS client)
+make headers     # stage the public integration headers into build/include
 make test        # full gate: every unit test, then the CLI suite
 make test-quick  # quick suite (layout, weights, stream, gpu ops, handoff, ane)
 make check-images# recorded image goldens under outputs/check-images
 make tools       # build/psnr, build/bench_gpu, build/inspect
 ```
 
-## Using it
+## Using the CLI
 
 1. **Fetch the weights.** `tools/download.sh gguf` pulls the quantized
    inference set (~24 GiB) into `~/models/MiniMax-H3-Image-GGUF`; the
@@ -103,6 +125,9 @@ Flag details, examples and the combination matrix are in
 - [CLI reference](docs/CLI.md) — every flag with its range and default, and
   the environment variables that change behaviour. `./h3-image -h` prints
   the compact form.
+- [Integrating the engine](docs/INTEGRATION.md) — the public C API, the
+  link contract and a minimal embedding example; the same facade the
+  macOS app consumes.
 - [Benchmarks](docs/BENCHMARKS.md) — the bench tools, the per-device
   results table and the procedure for adding a machine.
 
@@ -110,7 +135,8 @@ Flag details, examples and the combination matrix are in
 
 | Path        | Contents                                              |
 |-------------|-------------------------------------------------------|
-| `src/app`   | CLI, argument handling, generation pipeline            |
+| `src/app`   | CLI, argument handling, generation pipeline, and the public `h3i_app_*` facade |
+| `app`       | macOS SwiftUI client (Swift); links the staged engine library, consumes the public facade only |
 | `src/gpu`   | Metal runtime, MPS graphs, shader sources               |
 | `src/model` | DiT denoiser, VAE, Qwen3-VL text encoder, vision tower |
 | `src/ane`   | Core ML `.mlpackage` writer and Neural Engine runner   |
